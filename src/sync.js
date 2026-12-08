@@ -14,26 +14,45 @@ const STAGE_GROUPS = [
  * 只更新状态，不重新分发卡片。
  */
 async function refreshQueueStatus(api, cfg, state, { log = () => {}, limit = 30 } = {}) {
+  // 未完成的优先刷新；已完成/已移除的排在后面顺带校验是否已进回收站
   const entries = Object.values(state.queue || {})
-    .filter((entry) => entry && entry.ai_stage !== 'completed')
-    .sort((a, b) => String(a.updated_at || '').localeCompare(String(b.updated_at || '')))
-    .slice(-limit);
+    .filter((entry) => entry && entry.id !== undefined && entry.id !== null)
+    .sort((a, b) => {
+      const aDone = a.ai_stage === 'completed' ? 1 : 0;
+      const bDone = b.ai_stage === 'completed' ? 1 : 0;
+      if (aDone !== bDone) return aDone - bDone;
+      return String(a.updated_at || '').localeCompare(String(b.updated_at || ''));
+    })
+    .slice(0, limit);
 
+  let removed = 0;
   for (const entry of entries) {
+    const id = String(entry.id);
     try {
       const demand = await api.getDemand(entry.id);
-      if (!demand) continue;
+      // 平台已删除/移入回收站的需求不在 active 范围，取不到就清出本地队列，避免一直挂在待分析
+      if (!demand || !demand.ai_stage) {
+        delete state.queue[id];
+        removed += 1;
+        log(`#${id} 已不在平台（可能被移入回收站），已从本地队列移除`);
+        continue;
+      }
       entry.ai_stage = demand.ai_stage;
       entry.ai_stage_label =
         demand.ai_stage_label || AI_STAGE_LABELS[demand.ai_stage] || demand.ai_stage || '';
       entry.status = demand.status;
       entry.status_label = demand.status_label || '';
       entry.updated_at = demand.updated_at;
-    } catch (_err) {
-      /* 单条刷新失败不影响整体 */
+    } catch (err) {
+      if (err.status === 404) {
+        delete state.queue[id];
+        removed += 1;
+        log(`#${id} 已不在平台（可能被移入回收站），已从本地队列移除`);
+      }
+      /* 其它错误（网络等）保留本地状态，下轮再试 */
     }
   }
-  return entries.length;
+  return { refreshed: entries.length - removed, removed };
 }
 
 async function syncOnce(api, cfg, state, { log = () => {}, force = false } = {}) {
