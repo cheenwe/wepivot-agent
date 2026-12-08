@@ -73,6 +73,7 @@ function help() {
   wepivot ack --id <id> [--profile <name>] [--note x]
   wepivot dispatch --id <id> [--profile <name>] [--force]
   wepivot download --id <id> --attachment-id <aid> [--profile <name>]
+  wepivot demand --id <id> [--profile <name>]   输出需求完整 JSON（详情面板用）
 
 编辑器 / 服务：
   wepivot mcp [--profile <name>]             MCP stdio 服务（编辑器调用）
@@ -395,8 +396,15 @@ function cmdAck(flags) {
   console.log(`[${cfg.name}] 已标记 #${flags.id} 为已处理`);
 }
 
-async function cmdDownload(flags) {
+async function cmdDemand(flags) {
   const cfg = requireConfig(loadCfg(flags));
+  if (!flags.id) throw new Error('缺少 --id');
+  const api = new WepivotApi(cfg);
+  const demand = await api.getDemand(flags.id);
+  console.log(JSON.stringify({ profile: cfg.name, demand }, null, 2));
+}
+
+async function cmdDownload(flags) {  const cfg = requireConfig(loadCfg(flags));
   if (!flags.id || !flags['attachment-id']) throw new Error('缺少 --id 或 --attachment-id');
   const api = new WepivotApi(cfg);
   const demand = await api.getDemand(flags.id);
@@ -642,6 +650,9 @@ async function main(argv) {
         break;
       case 'download':
         await cmdDownload(flags);
+        break;
+      case 'demand':
+        await cmdDemand(flags);
         break;
       case 'mcp':
         cmdMcp(flags);

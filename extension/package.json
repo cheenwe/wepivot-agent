@@ -2,7 +2,7 @@
   "name": "wepivot-agent",
   "displayName": "wepivot-agent",
   "description": "按窗口绑定 WePivot 项目与 Agent Token：后台监控需求、分发任务卡片，并通过 MCP 让 Agent 直接认领与回传",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "cheenwe",
   "license": "UNLICENSED",
   "engines": {
@@ -48,6 +48,30 @@
       {
         "command": "wepivot.openLog",
         "title": "WePivot: 查看监控日志"
+      },
+      {
+        "command": "wepivot.refreshTasks",
+        "title": "WePivot: 刷新任务",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "wepivot.openDetail",
+        "title": "WePivot: 打开需求详情",
+        "icon": "$(preview)"
+      },
+      {
+        "command": "wepivot.openTaskCard",
+        "title": "WePivot: 打开任务卡片",
+        "icon": "$(markdown)"
+      },
+      {
+        "command": "wepivot.ackTask",
+        "title": "WePivot: 标记已处理",
+        "icon": "$(check)"
+      },
+      {
+        "command": "wepivot.useProfile",
+        "title": "WePivot: 用此连接绑定当前窗口"
       }
     ],
     "configuration": {
@@ -74,6 +98,58 @@
           "description": "绑定连接后自动写入本窗口的 MCP 配置（.trae/mcp.json、.cursor/mcp.json 或 .vscode/mcp.json）"
         }
       }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "wepivot",
+          "title": "wepivot-agent",
+          "icon": "media/wepivot.svg"
+        }
+      ]
+    },
+    "views": {
+      "wepivot": [
+        {
+          "id": "wepivot.tasks",
+          "name": "任务"
+        },
+        {
+          "id": "wepivot.connections",
+          "name": "连接"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "wepivot.refreshTasks",
+          "when": "view == wepivot.tasks",
+          "group": "navigation@1"
+        },
+        {
+          "command": "wepivot.syncNow",
+          "when": "view == wepivot.tasks",
+          "group": "navigation@2"
+        },
+        {
+          "command": "wepivot.selectProfile",
+          "when": "view == wepivot.connections",
+          "group": "navigation@1"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "wepivot.openTaskCard",
+          "when": "view == wepivot.tasks && viewItem == wepivotTask",
+          "group": "inline@1"
+        },
+        {
+          "command": "wepivot.ackTask",
+          "when": "view == wepivot.tasks && viewItem == wepivotTask",
+          "group": "inline@2"
+        }
+      ]
     }
   },
   "icon": "icon.png",

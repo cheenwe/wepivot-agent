@@ -150,8 +150,14 @@ wepivot profile import --file conn.txt    # 从文件读取
 
 `extension/` 是一个标准 VS Code 系扩展（Trae / Cursor / WorkBuddy 通用），安装后：
 
+- **左侧活动栏**新增 `wepivot-agent` 图标：
+  - 「任务」视图：按连接 / 阶段（需求分析、批准后实施）分组展示任务，未处理高亮，45 秒自动刷新；
+  - 「连接」视图：列出全部连接与运行状态，点击即可把当前窗口绑定到该连接；
+- **点击任务打开详情面板**（Webview）：需求描述、截图、附件、AI 分析、拟改造清单、人工审批意见、
+  实施结果、评论与动态时间线；面板内可刷新、打开任务卡片、下载附件、打开截图原图；
+- 视图标题栏与任务行内提供：刷新、立即同步、打开卡片、标记已处理；
 - 状态栏显示「当前窗口连接 + 待处理数」，点击查看任务队列；
-- 命令面板提供：`WePivot: 配置当前窗口连接`、`切换连接`、`启动/停止后台监控`、`立即同步任务`、`查看任务队列`、`查看监控日志`；
+- 命令面板提供：`配置当前窗口连接`、`从剪贴板导入连接`、`切换连接`、`启动/停止后台监控`、`立即同步任务`、`查看任务队列`、`打开需求详情`、`刷新任务`、`查看监控日志`；
 - 绑定连接时自动把该窗口的 MCP 配置写到 `.trae/mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json`（带 `--profile` 与 `--project`，保证不同窗口用不同 Token）；
 - Token 同时存入编辑器 SecretStorage，配置文件仍是本机 600。
 
@@ -293,7 +299,9 @@ wepivot-agent/
 │   ├── sync.js             # 全量扫描
 │   ├── daemon.js           # 长轮询守护（可同时跑多个连接）
 │   └── mcp.js              # MCP stdio 服务
-├── extension/              # 编辑器扩展（Trae / Cursor / WorkBuddy）
+├── extension/              # 编辑器扩展（侧边栏任务树 + 详情 Webview）
+│   ├── media/wepivot.svg   # 活动栏图标
+│   └── icon.png            # 扩展图标
 ├── scripts/
 │   ├── setup.sh            # 一键配置
 │   └── install-extension.sh

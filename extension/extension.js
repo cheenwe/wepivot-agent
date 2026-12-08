@@ -400,6 +400,7 @@ async function commandSyncNow() {
   vscode.window.showInformationMessage(
     out.ok ? `[${profile}] 同步完成：${(out.stdout || '').trim().split('\n').pop()}` : `同步失败：${out.stderr}`
   );
+  if (tasksProviderRef) tasksProviderRef.refresh();
   await refreshStatus();
 }
 
@@ -413,17 +414,423 @@ async function commandOpenLog() {
   }
 }
 
+// ===== 侧边栏：任务树 / 连接树 =====
+const STAGE_LABELS = { analysis: '需求分析', implementation: '批准后实施' };
+let tasksProviderRef = null;
+
+async function queueItems(profile) {
+  const res = await runJson(['queue', '--json', '--all', '--profile', profile]);
+  return (res.data && res.data.items) || [];
+}
+
+function stageNode(profile, stage, items) {
+  const node = new vscode.TreeItem(STAGE_LABELS[stage] || stage);
+  node.description = `${items.length}`;
+  node.collapsibleState = items.length
+    ? vscode.TreeItemCollapsibleState.Expanded
+    : vscode.TreeItemCollapsibleState.None;
+  node.iconPath = new vscode.ThemeIcon(stage === 'implementation' ? 'rocket' : 'checklist');
+  node.kind = 'stage';
+  node.profile = profile;
+  node.items = items;
+  node.contextValue = 'wepivotStage';
+  return node;
+}
+
+function taskNode(profile, item) {
+  const node = new vscode.TreeItem(`#${item.id} ${item.code || ''}`.trim());
+  node.description = item.title || '';
+  node.tooltip = [
+    item.title || '',
+    `阶段：${STAGE_LABELS[item.stage] || item.stage}`,
+    `状态：${item.ai_stage || '-'}`,
+    `卡片：${item.card || '-'}`
+  ].join('\n');
+  node.id = `${profile}:${item.id}`;
+  node.contextValue = 'wepivotTask';
+  node.iconPath = new vscode.ThemeIcon(item.acked ? 'pass-filled' : 'circle-filled');
+  node.demandId = item.id;
+  node.profile = profile;
+  node.card = item.card;
+  node.command = {
+    command: 'wepivot.openDetail',
+    title: '打开需求详情',
+    arguments: [{ profile, id: item.id, card: item.card }]
+  };
+  return node;
+}
+
+function profileNode(profile) {
+  const node = new vscode.TreeItem(profile.profile, vscode.TreeItemCollapsibleState.Expanded);
+  node.description = `${profile.daemon_running ? '监控中' : '未启动'} · 待处理 ${profile.queue_pending || 0}`;
+  node.tooltip = `${profile.label || ''}\n${profile.domain || ''}\n${profile.project_uuid || ''}`;
+  node.iconPath = new vscode.ThemeIcon(profile.daemon_running ? 'pulse' : 'circle-slash');
+  node.kind = 'profile';
+  node.profile = profile.profile;
+  node.contextValue = 'wepivotProfile';
+  return node;
+}
+
+class TaskTreeProvider {
+  constructor() {
+    this._emitter = new vscode.EventEmitter();
+    this.onDidChangeTreeData = this._emitter.event;
+  }
+
+  refresh() {
+    this._emitter.fire();
+  }
+
+  async getChildren(node) {
+    if (!node) {
+      const res = await runJson(['status', '--all', '--json']);
+      const profiles = Array.isArray(res.data) ? res.data : [];
+      if (!profiles.length) return [];
+      if (profiles.length === 1) return this.stageChildren(profiles[0].profile);
+      return profiles.map(profileNode);
+    }
+    if (node.kind === 'profile') return this.stageChildren(node.profile);
+    if (node.kind === 'stage') return node.items.map((item) => taskNode(node.profile, item));
+    return [];
+  }
+
+  async stageChildren(profile) {
+    const items = await queueItems(profile);
+    return ['analysis', 'implementation'].map((stage) =>
+      stageNode(profile, stage, items.filter((item) => item.stage === stage))
+    );
+  }
+
+  getTreeItem(node) {
+    return node;
+  }
+}
+
+class ConnectionsProvider {
+  constructor() {
+    this._emitter = new vscode.EventEmitter();
+    this.onDidChangeTreeData = this._emitter.event;
+  }
+
+  refresh() {
+    this._emitter.fire();
+  }
+
+  async getChildren() {
+    const res = await runJson(['status', '--all', '--json']);
+    const profiles = Array.isArray(res.data) ? res.data : [];
+    return profiles.map((item) => {
+      const node = new vscode.TreeItem(item.profile, vscode.TreeItemCollapsibleState.None);
+      node.description = `${item.daemon_running ? '监控中' : '未启动'} · 待处理 ${item.queue_pending || 0}${
+        item.is_default ? ' · 默认' : ''
+      }`;
+      node.tooltip = `${item.label || ''}\n${item.domain || ''}\n${item.project_uuid || ''}`;
+      node.iconPath = new vscode.ThemeIcon(item.daemon_running ? 'pulse' : 'circle-slash');
+      node.contextValue = 'wepivotProfile';
+      node.command = {
+        command: 'wepivot.useProfile',
+        title: '绑定当前窗口',
+        arguments: [item.profile]
+      };
+      return node;
+    });
+  }
+
+  getTreeItem(node) {
+    return node;
+  }
+}
+
+// ===== 需求详情 Webview =====
+let detailPanel = null;
+let detailState = null;
+
+function esc(value) {
+  return String(value === undefined || value === null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function fmtTime(value) {
+  if (!value) return '-';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(
+    d.getMinutes()
+  )}`;
+}
+
+function renderDetail(profile, demand, card) {
+  const images = Array.isArray(demand.image_urls) ? demand.image_urls : [];
+  const attachments = Array.isArray(demand.attachments) ? demand.attachments : [];
+  const events = Array.isArray(demand.events) ? demand.events : [];
+  const changes = Array.isArray(demand.ai_proposed_changes) ? demand.ai_proposed_changes : [];
+
+  const section = (title, body) =>
+    body ? `<section><h2>${esc(title)}</h2><div class="body">${body}</div></section>` : '';
+
+  const changesHtml = changes.length
+    ? `<ul class="changes">${changes
+        .map(
+          (item) =>
+            `<li><code>${esc(item.target)}</code> <span class="tag">${esc(
+              item.action || 'modify'
+            )}</span> <span class="risk">${esc(item.risk || '-')}</span><div>${esc(
+              item.summary || ''
+            )}</div></li>`
+        )
+        .join('')}</ul>`
+    : '';
+
+  const imagesHtml = images.length
+    ? `<div class="chips">${images
+        .map(
+          (url, idx) =>
+            `<button class="link" data-action="openUrl" data-url="${esc(url)}">截图 ${idx + 1}</button>`
+        )
+        .join('')}</div>`
+    : '';
+
+  const attachmentsHtml = attachments.length
+    ? `<ul class="attachments">${attachments
+        .map(
+          (att) =>
+            `<li><span>${esc(att.file_name || att.name || '附件')}</span><button class="link" data-action="download" data-attachment="${
+              att.id
+            }">下载</button></li>`
+        )
+        .join('')}</ul>`
+    : '';
+
+  const eventsHtml = events.length
+    ? `<ul class="timeline">${events
+        .map((ev) => {
+          const note = ev.public_note || ev.note || '';
+          const inner = ev.internal_note ? `<div class="internal">内部：${esc(ev.internal_note)}</div>` : '';
+          const status = ev.to_status ? `<span class="tag">${esc(ev.to_status)}</span>` : '';
+          return `<li><div class="meta"><b>${esc(ev.actor_name || '系统')}</b> · ${esc(
+            fmtTime(ev.created_at)
+          )} ${status}</div><div>${esc(note)}</div>${inner}</li>`;
+        })
+        .join('')}</ul>`
+    : '<p class="muted">暂无动态</p>';
+
+  const kv = (label, value) =>
+    `<div class="kv"><span>${esc(label)}</span><b>${esc(value === null || value === undefined || value === '' ? '-' : value)}</b></div>`;
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8" />
+<style>
+  body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); padding: 18px 22px 40px; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  .sub { color: var(--vscode-descriptionForeground); font-size: 12px; margin-bottom: 14px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--vscode-descriptionForeground); margin: 22px 0 8px; }
+  section { border-top: 1px solid var(--vscode-panel-border); padding-top: 2px; }
+  .body { white-space: pre-wrap; line-height: 1.65; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px 18px; margin: 12px 0 4px; }
+  .kv { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; }
+  .kv span { color: var(--vscode-descriptionForeground); }
+  .tag { background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); border-radius: 8px; padding: 0 6px; font-size: 11px; }
+  .risk { color: var(--vscode-descriptionForeground); font-size: 11px; }
+  .muted { color: var(--vscode-descriptionForeground); }
+  button.link { background: none; border: 1px solid var(--vscode-button-border, transparent); color: var(--vscode-textLink-foreground); cursor: pointer; padding: 1px 6px; border-radius: 4px; }
+  button.link:hover { text-decoration: underline; }
+  .toolbar { display: flex; gap: 8px; margin: 12px 0 4px; }
+  button.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 4px 12px; border-radius: 4px; cursor: pointer; }
+  button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: none; padding: 4px 12px; border-radius: 4px; cursor: pointer; }
+  ul { margin: 6px 0; padding-left: 18px; }
+  li { margin: 6px 0; }
+  .timeline { list-style: none; padding-left: 0; }
+  .timeline li { border-left: 2px solid var(--vscode-panel-border); padding-left: 10px; }
+  .meta { font-size: 12px; color: var(--vscode-descriptionForeground); }
+  .internal { font-size: 12px; color: var(--vscode-errorForeground); margin-top: 4px; }
+  .attachments { list-style: none; padding-left: 0; }
+  .attachments li { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  code { font-family: var(--vscode-editor-font-family); background: var(--vscode-textCodeBlock-background); padding: 1px 4px; border-radius: 3px; }
+</style></head>
+<body>
+  <h1>#${esc(demand.id)} ${esc(demand.title || '')}</h1>
+  <div class="sub">${esc(demand.code || '')} · ${esc(demand.project_name || profile)} · 更新于 ${esc(
+    fmtTime(demand.updated_at)
+  )}</div>
+
+  <div class="toolbar">
+    <button class="primary" data-action="refresh">刷新</button>
+    <button class="secondary" data-action="openCard">打开任务卡片</button>
+  </div>
+
+  <div class="grid">
+    ${kv('状态', demand.status_label || demand.status)}
+    ${kv('AI 阶段', demand.ai_stage_label || demand.ai_stage)}
+    ${kv('提交人', demand.submitter_name)}
+    ${kv('负责人', demand.assigned_admin_name)}
+    ${kv('预估工时', demand.ai_estimated_hours)}
+    ${kv('计划 / 实际', `${demand.planned_hours || '-'} / ${demand.actual_hours || '-'}`)}
+    ${kv('创建时间', fmtTime(demand.created_at))}
+    ${kv('认领人', demand.ai_claimed_by)}
+  </div>
+
+  ${section('需求描述', `<div class="body">${esc(demand.content || '')}</div>`)}
+  ${section('截图', imagesHtml)}
+  ${section('附件', attachmentsHtml)}
+  ${section('AI 分析', `<div class="body">${esc(demand.ai_analysis_markdown || '')}</div>`)}
+  ${section('拟改造清单', changesHtml)}
+  ${section(
+    '人工审批意见',
+    demand.ai_approval_note
+      ? `<div class="body">${esc(demand.ai_approval_note)}</div><div class="muted">${
+          demand.ai_approved_by_name ? `审批人：${esc(demand.ai_approved_by_name)} · ${esc(fmtTime(demand.ai_approved_at))}` : ''
+        }</div>`
+      : ''
+  )}
+  ${section(
+    '实施结果',
+    demand.ai_implementation_summary ? `<div class="body">${esc(demand.ai_implementation_summary)}</div>` : ''
+  )}
+  ${section('评论与动态', eventsHtml)}
+
+  <script>
+    const vscode = acquireVsCodeApi();
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      if (action === 'openUrl') vscode.postMessage({ type: 'openUrl', url: btn.dataset.url });
+      else if (action === 'download') vscode.postMessage({ type: 'download', attachmentId: btn.dataset.attachment });
+      else if (action === 'openCard') vscode.postMessage({ type: 'openCard' });
+      else if (action === 'refresh') vscode.postMessage({ type: 'refresh' });
+    });
+  </script>
+</body></html>`;
+}
+
+async function showDetail(arg) {
+  const profile = (arg && arg.profile) || resolveProfile();
+  const id = arg && arg.id;
+  if (!profile || !id) return;
+
+  const res = await runJson(['demand', '--id', String(id), '--profile', profile]);
+  const demand = res.data && res.data.demand;
+  if (!demand) {
+    vscode.window.showErrorMessage(`加载需求 #${id} 失败：${(res.raw && res.raw.stderr) || '无数据'}`);
+    return;
+  }
+
+  const queueRes = await runJson(['queue', '--json', '--all', '--profile', profile]);
+  const item = ((queueRes.data && queueRes.data.items) || []).find(
+    (q) => String(q.id) === String(id)
+  );
+  const card = (item && item.card) || (arg && arg.card) || '';
+  detailState = { profile, id: demand.id, card };
+
+  if (!detailPanel) {
+    detailPanel = vscode.window.createWebviewPanel(
+      'wepivotDetail',
+      'WePivot 需求详情',
+      vscode.ViewColumn.Beside,
+      { enableScripts: true, retainContextWhenHidden: true }
+    );
+    detailPanel.onDidDispose(() => {
+      detailPanel = null;
+    });
+    detailPanel.webview.onDidReceiveMessage(async (msg) => {
+      if (!detailState) return;
+      if (msg.type === 'refresh') {
+        await showDetail({ profile: detailState.profile, id: detailState.id });
+        return;
+      }
+      if (msg.type === 'openCard') {
+        if (!detailState.card) {
+          vscode.window.showWarningMessage('该任务还没有本地卡片，先执行一次同步');
+          return;
+        }
+        const doc = await vscode.workspace.openTextDocument(detailState.card);
+        await vscode.window.showTextDocument(doc, { preview: false });
+        return;
+      }
+      if (msg.type === 'openUrl') {
+        await vscode.env.openExternal(vscode.Uri.parse(String(msg.url)));
+        return;
+      }
+      if (msg.type === 'download') {
+        const out = await run([
+          'download',
+          '--id',
+          String(detailState.id),
+          '--attachment-id',
+          String(msg.attachmentId),
+          '--profile',
+          detailState.profile
+        ]);
+        if (out.ok) {
+          const match = (out.stdout || '').match(/已下载：(.+?)（/);
+          vscode.window.showInformationMessage(`附件已下载：${match ? match[1] : '完成'}`);
+        } else {
+          vscode.window.showErrorMessage(`下载失败：${out.stderr || out.stdout}`);
+        }
+      }
+    });
+  }
+
+  detailPanel.title = `#${demand.id} ${demand.code || ''}`.trim();
+  detailPanel.webview.html = renderDetail(profile, demand, card);
+}
+
 function activate(context) {
   extContext = context;
   statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 98);
   statusItem.show();
   context.subscriptions.push(statusItem);
 
+  const tasksProvider = new TaskTreeProvider();
+  const connectionsProvider = new ConnectionsProvider();
+  tasksProviderRef = tasksProvider;
+  context.subscriptions.push(
+    vscode.window.registerTreeDataProvider('wepivot.tasks', tasksProvider),
+    vscode.window.registerTreeDataProvider('wepivot.connections', connectionsProvider)
+  );
+
   const register = (name, handler) =>
     context.subscriptions.push(vscode.commands.registerCommand(name, handler));
 
   register('wepivot.setup', commandSetup);
   register('wepivot.importFromClipboard', commandImportClipboard);
+  register('wepivot.refreshTasks', async () => {
+    tasksProvider.refresh();
+    connectionsProvider.refresh();
+    await refreshStatus();
+  });
+  register('wepivot.openDetail', showDetail);
+  register('wepivot.openTaskCard', async (node) => {
+    if (!node || !node.card) {
+      vscode.window.showWarningMessage('该任务还没有本地卡片，先执行一次同步');
+      return;
+    }
+    const doc = await vscode.workspace.openTextDocument(node.card);
+    await vscode.window.showTextDocument(doc, { preview: false });
+  });
+  register('wepivot.ackTask', async (node) => {
+    if (!node || !node.demandId) return;
+    const out = await run(['ack', '--id', String(node.demandId), '--profile', node.profile]);
+    if (!out.ok) vscode.window.showErrorMessage(`标记失败：${out.stderr || out.stdout}`);
+    tasksProvider.refresh();
+    await refreshStatus();
+  });
+  register('wepivot.useProfile', async (profileName) => {
+    if (!profileName) return;
+    const mcpFile = await bindProfileToWindow(profileName);
+    await startMonitor(profileName);
+    tasksProvider.refresh();
+    connectionsProvider.refresh();
+    await refreshStatus();
+    vscode.window.showInformationMessage(
+      `当前窗口已绑定「${profileName}」${mcpFile ? `，MCP：${mcpFile}` : ''}`
+    );
+  });
   register('wepivot.selectProfile', commandSelectProfile);
   register('wepivot.startMonitor', async () => {
     const profile = resolveProfile();
@@ -458,6 +865,12 @@ function activate(context) {
   timer = setInterval(refreshStatus, 15000);
   context.subscriptions.push({ dispose: () => timer && clearInterval(timer) });
 
+  setTimeout(() => tasksProvider.refresh(), 600);
+  const treeTimer = setInterval(() => {
+    if (tasksProviderRef) tasksProviderRef.refresh();
+  }, 45000);
+  context.subscriptions.push({ dispose: () => clearInterval(treeTimer) });
+
   const profile = resolveProfile();
   const autoStart = vscode.workspace.getConfiguration('wepivot').get('autoStart');
   if (profile && autoStart) startMonitor(profile);
@@ -467,4 +880,4 @@ function deactivate() {
   if (timer) clearInterval(timer);
 }
 
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, renderDetail };
