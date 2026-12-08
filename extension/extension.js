@@ -578,7 +578,7 @@ function fmtTime(value) {
   )}`;
 }
 
-function renderDetail(profile, demand, card) {
+function renderDetail(profile, demand, card, ctx = {}) {
   const images = Array.isArray(demand.image_urls) ? demand.image_urls : [];
   const attachments = Array.isArray(demand.attachments) ? demand.attachments : [];
   const events = Array.isArray(demand.events) ? demand.events : [];
@@ -665,6 +665,7 @@ function renderDetail(profile, demand, card) {
   .attachments { list-style: none; padding-left: 0; }
   .attachments li { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
   .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .hint { color: var(--vscode-descriptionForeground); font-size: 12px; margin: 4px 0 0; }
   code { font-family: var(--vscode-editor-font-family); background: var(--vscode-textCodeBlock-background); padding: 1px 4px; border-radius: 3px; }
 </style></head>
 <body>
@@ -676,7 +677,28 @@ function renderDetail(profile, demand, card) {
   <div class="toolbar">
     <button class="primary" data-action="refresh">刷新</button>
     <button class="secondary" data-action="openCard">打开任务卡片</button>
+    ${
+      ['pending_analysis', 'rejected'].includes(String(demand.ai_stage))
+        ? '<button class="primary" data-action="analyze">开始分析</button>'
+        : ''
+    }
+    ${
+      String(demand.ai_stage) === 'awaiting_approval'
+        ? '<button class="primary" data-action="openPlatform">在平台批准</button>'
+        : ''
+    }
+    ${ctx.boardUrl ? '<button class="secondary" data-action="openPlatform">在平台打开</button>' : ''}
   </div>
+  ${
+    ['pending_analysis', 'rejected'].includes(String(demand.ai_stage))
+      ? '<div class="hint">开始分析会先认领需求，再调用本地 Agent 只读分析并自动提交送审。</div>'
+      : ''
+  }
+  ${
+    String(demand.ai_stage) === 'awaiting_approval'
+      ? '<div class="hint">审批需在平台看板完成（人工批准红线，Agent 接口无权代批），点击后直达该需求的审批弹窗。</div>'
+      : ''
+  }
 
   <div class="grid">
     ${kv('状态', demand.status_label || demand.status)}
@@ -728,6 +750,8 @@ function renderDetail(profile, demand, card) {
       else if (action === 'download') vscode.postMessage({ type: 'download', attachmentId: btn.dataset.attachment });
       else if (action === 'openCard') vscode.postMessage({ type: 'openCard' });
       else if (action === 'refresh') vscode.postMessage({ type: 'refresh' });
+      else if (action === 'analyze') vscode.postMessage({ type: 'analyze' });
+      else if (action === 'openPlatform') vscode.postMessage({ type: 'openPlatform' });
     });
   </script>
 </body></html>`;
@@ -745,6 +769,14 @@ async function showDetail(arg) {
     return;
   }
 
+  const statusRes = await runJson(['status', '--json', '--profile', profile]);
+  const statusData = statusRes.data || {};
+  const boardUrl =
+    statusData.domain && statusData.project_uuid
+      ? `${String(statusData.domain).replace(/\/$/, '')}/projects/${statusData.project_uuid}/board?feedback=${
+          demand.id
+        }`
+      : '';
   const queueRes = await runJson(['queue', '--json', '--all', '--profile', profile]);
   const item = ((queueRes.data && queueRes.data.items) || []).find(
     (q) => String(q.id) === String(id)
@@ -777,6 +809,57 @@ async function showDetail(arg) {
         await vscode.window.showTextDocument(doc, { preview: false });
         return;
       }
+      if (msg.type === 'openPlatform') {
+        const res = await runJson(['status', '--json', '--profile', detailState.profile]);
+        const data = res.data || {};
+        if (!data.domain || !data.project_uuid) {
+          vscode.window.showWarningMessage('连接未配置 project_uuid，无法拼出平台地址');
+          return;
+        }
+        const url = `${String(data.domain).replace(/\/$/, '')}/projects/${data.project_uuid}/board?feedback=${
+          detailState.id
+        }`;
+        await vscode.env.openExternal(vscode.Uri.parse(url));
+        return;
+      }
+      if (msg.type === 'analyze') {
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: `正在分析 #${detailState.id}（认领 → 只读分析 → 提交送审）`,
+            cancellable: false
+          },
+          async () => {
+            const out = await run([
+              'auto',
+              '--id',
+              String(detailState.id),
+              '--profile',
+              detailState.profile
+            ]);
+            let result = null;
+            try {
+              result = JSON.parse((out.stdout || '').slice((out.stdout || '').indexOf('{')));
+            } catch (_err) {
+              result = null;
+            }
+            if (result && result.ok) {
+              vscode.window.showInformationMessage(`#${detailState.id} 分析已提交，等待批准`);
+            } else if (result && result.reason === 'conflict') {
+              vscode.window.showWarningMessage('该需求已被其他 Agent 认领，已跳过');
+            } else if (result && result.reason === 'disabled') {
+              vscode.window.showWarningMessage('自动分析未开启，请先点击视图标题栏的「切换自动分析」');
+            } else {
+              vscode.window.showErrorMessage(
+                `分析未完成：${(result && (result.reason || result.error)) || out.stderr || '未知原因'}`
+              );
+            }
+          }
+        );
+        if (tasksProviderRef) tasksProviderRef.refresh();
+        await showDetail({ profile: detailState.profile, id: detailState.id });
+        return;
+      }
       if (msg.type === 'openUrl') {
         await vscode.env.openExternal(vscode.Uri.parse(String(msg.url)));
         return;
@@ -802,7 +885,7 @@ async function showDetail(arg) {
   }
 
   detailPanel.title = `#${demand.id} ${demand.code || ''}`.trim();
-  detailPanel.webview.html = renderDetail(profile, demand, card);
+  detailPanel.webview.html = renderDetail(profile, demand, card, { boardUrl });
 }
 
 function activate(context) {
