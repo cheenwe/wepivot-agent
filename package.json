@@ -1,0 +1,25 @@
+{
+  "name": "wepivot-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WePivot 任务代理：后台长轮询需求变更、分发任务卡片、以 MCP 方式接入 Trae / Cursor / WorkBuddy 等编辑器",
+  "bin": {
+    "wepivot": "bin/wepivot.js"
+  },
+  "main": "src/cli.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node bin/wepivot.js daemon",
+    "mcp": "node bin/wepivot.js mcp",
+    "sync": "node bin/wepivot.js sync"
+  },
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cheenwe/wepivot-agent.git"
+  },
+  "homepage": "https://github.com/cheenwe/wepivot-agent#readme",
+  "author": "cheenwe"
+}

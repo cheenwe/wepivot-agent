@@ -1,0 +1,158 @@
+// WePivot 开放接口客户端：仅用 Node 内置 fetch，无第三方依赖
+'use strict';
+
+const BASE_PATH = '/api/open/agent';
+
+class ApiError extends Error {
+  constructor(message, status, body) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+class WepivotApi {
+  constructor(cfg) {
+    if (!cfg.domain || !cfg.token) throw new ApiError('缺少 domain / token', 0, null);
+    this.base = cfg.domain.replace(/\/+$/, '');
+    this.token = cfg.token;
+  }
+
+  async request(method, urlPath, { query, body, timeout = 30000, raw = false, text = false } = {}) {
+    const url = new URL(`${this.base}${BASE_PATH}${urlPath}`);
+    for (const [key, value] of Object.entries(query || {})) {
+      if (value === undefined || value === null || value === '') continue;
+      url.searchParams.set(key, String(value));
+    }
+
+    const headers = { Authorization: `Bearer ${this.token}`, Accept: 'application/json' };
+    const init = { method, headers, signal: AbortSignal.timeout(timeout) };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+
+    let res;
+    try {
+      res = await fetch(url, init);
+    } catch (err) {
+      const hint = err.name === 'TimeoutError' ? '（请求超时）' : '';
+      throw new ApiError(`${method} ${url.pathname} 网络失败${hint}: ${err.message}`, 0, null);
+    }
+
+    if (raw && res.ok) {
+      return { buffer: Buffer.from(await res.arrayBuffer()), headers: res.headers };
+    }
+
+    const bodyText = await res.text();
+    if (text && res.ok) return bodyText;
+
+    let data = null;
+    try {
+      data = bodyText ? JSON.parse(bodyText) : null;
+    } catch (_err) {
+      data = { raw: bodyText };
+    }
+
+    if (!res.ok) {
+      const msg =
+        (data && (data.msg || data.message || data.error)) || `HTTP ${res.status} ${res.statusText}`;
+      throw new ApiError(String(msg), res.status, data);
+    }
+    return data;
+  }
+
+  // ---- 平台规则（连接后第一步拉取）----
+  getInstructions() {
+    return this.request('GET', '/instructions.md', { text: true, timeout: 60000 });
+  }
+
+  getSpec() {
+    return this.request('GET', '/spec', { timeout: 60000 });
+  }
+
+  // ---- 基础 ----
+  ping() {
+    return this.request('GET', '/ping');
+  }
+
+  events(afterId = 'latest', waitSeconds = 20) {
+    return this.request('GET', '/events', {
+      query: { after_id: afterId, wait_seconds: waitSeconds },
+      timeout: (Number(waitSeconds) + 30) * 1000
+    });
+  }
+
+  // ---- 需求 ----
+  async listDemands(stage) {
+    const data = await this.request('GET', '/demands', { query: { stage } });
+    return normalizeList(data);
+  }
+
+  async getDemand(id) {
+    const data = await this.request('GET', `/demands/${id}`);
+    return data && (data.demand || data.data || data) ? data.demand || data.data || data : data;
+  }
+
+  claimAnalysis(id) {
+    return this.request('POST', `/demands/${id}/claim_analysis`, { body: {} });
+  }
+
+  submitAnalysis(id, payload) {
+    return this.request('POST', `/demands/${id}/submit_analysis`, { body: payload, timeout: 120000 });
+  }
+
+  estimate(id, payload) {
+    return this.request('POST', `/demands/${id}/estimate`, { body: payload });
+  }
+
+  claimImplementation(id) {
+    return this.request('POST', `/demands/${id}/claim_implementation`, { body: {} });
+  }
+
+  workLogs(id, payload) {
+    return this.request('POST', `/demands/${id}/work_logs`, { body: payload });
+  }
+
+  completeImplementation(id, payload) {
+    return this.request('POST', `/demands/${id}/complete_implementation`, { body: payload, timeout: 120000 });
+  }
+
+  release(id, note) {
+    return this.request('POST', `/demands/${id}/release`, { body: { note } });
+  }
+
+  // ---- 文档 ----
+  async listDocuments(query) {
+    const data = await this.request('GET', '/documents', { query });
+    return normalizeList(data);
+  }
+
+  createDocument(payload) {
+    return this.request('POST', '/documents', { body: payload, timeout: 120000 });
+  }
+
+  patchDocument(docId, payload) {
+    return this.request('PATCH', `/documents/${docId}`, { body: payload, timeout: 120000 });
+  }
+
+  // ---- 附件 ----
+  downloadAttachment(id, attachmentId) {
+    return this.request('GET', `/demands/${id}/attachments/${attachmentId}/download`, {
+      raw: true,
+      timeout: 120000
+    });
+  }
+}
+
+function normalizeList(data) {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== 'object') return [];
+  for (const key of ['demands', 'documents', 'data', 'items', 'list', 'records']) {
+    if (Array.isArray(data[key])) return data[key];
+  }
+  return [];
+}
+
+module.exports = { WepivotApi, ApiError, normalizeList };

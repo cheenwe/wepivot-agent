@@ -1,0 +1,312 @@
+<p align="center">
+  <img src="assets/icon-512.png" width="96" alt="wepivot-agent" />
+</p>
+
+# wepivot-agent
+
+把 WePivot 项目与需求协作平台接进你常用的 AI 编辑器：**配好域名 + Token 后，后台常驻长轮询**，
+新需求 / 打回 / 已批准任务会自动生成任务卡片并分发；编辑器里的 Agent 通过 MCP 工具直接认领、提交、回传。
+
+仓库：<https://github.com/cheenwe/wepivot-agent>
+
+## 需求拆解（对应你的原始诉求）
+
+| 诉求 | 实现 |
+| --- | --- |
+| 后台持续接收平台请求，不再靠人工盯着 | `wepivot daemon` 常驻，游标长轮询 `/events?wait_seconds=20`，断线指数退避重连 |
+| 及时处理任务 | 事件到达即拉详情、写任务卡片；另有 5 分钟全量扫描兜底，防止事件漏收 |
+| 接收与分发任务 | 卡片落到 `inbox/<连接名>/<阶段>/`，支持 shell 钩子与自动打开编辑器；`wepivot queue` 统一查看 |
+| 只配域名 + Token 即可用 | 复制平台凭证文本 → 一键导入（剪贴板自动解析），配置存 `~/.wepivot/config.json`（600） |
+| 支持 Trae / Cursor / WorkBuddy 等 | 标准 MCP（stdio）服务 + 编辑器扩展，按窗口绑定不同项目 / Token |
+| 项目放在 ~/workspace/ai | 本项目即 `~/workspace/ai/wepivot-agent` |
+
+## 架构
+
+```
+WePivot 平台
+   │  /api/open/agent/events（游标长轮询，最长挂起 20s）
+   ▼
+wepivot daemon（launchd 常驻，可同时监控多个连接）
+   ├─ 启动即拉取平台规则 /instructions.md + /spec（每 6 小时刷新）
+   ├─ 增量事件 → 去重 → 拉需求详情 → 渲染任务卡片
+   ├─ 每 5 分钟全量扫描 pending_analysis,rejected / approved 兜底
+   └─ 分发：inbox/<连接名>/ 卡片 + queue/*.json + 可选 shell 钩子 / 自动打开编辑器
+
+编辑器（Trae / Cursor / WorkBuddy）
+   ├─ MCP initialize 注入平台规则全文（wepivot_get_rules 可刷新）
+   └─ MCP: queue / get_demand / claim_* / submit_* / complete_* / documents ...
+```
+
+## 一键配置（推荐）
+
+前提：Node.js ≥ 18；已拿到平台的「服务地址 / Token / project_uuid」文本（整段复制即可）。
+
+```bash
+cd ~/workspace/ai/wepivot-agent
+
+# 一条命令完成：解析剪贴板 → 保存连接 → 装编辑器扩展 → 装后台常驻 → 首次同步
+./scripts/setup.sh
+
+# 已经有连接、只想装扩展与常驻
+./scripts/setup.sh --skip-clipboard
+```
+
+也可以在编辑器里完成：装好扩展后，命令面板执行 **`WePivot: 从剪贴板导入连接`**，
+会自动完成「解析 → 保存连接 → 绑定当前窗口 → 写本窗口 MCP 配置 → 启动监控」。
+
+首次配置后：
+
+1. 重启 Trae / Cursor / WorkBuddy；
+2. 状态栏出现 `WePivot <连接名> · <待处理数>`；
+3. 让 Agent 先调用 `wepivot_get_rules`（规则已随 MCP 连接注入），再 `wepivot_queue` 领任务。
+
+> Token 只保存在本机 `~/.wepivot/config.json`（600）与编辑器 SecretStorage，不会写入仓库。
+
+## 手动配置（分步，排查用）
+
+```bash
+cd ~/workspace/ai/wepivot-agent
+
+# 1. 新增一个连接（可加多个：不同项目 / 不同 Token）
+node bin/wepivot.js profile add \
+  --name <连接名> --label <项目名> \
+  --domain https://<平台域名> \
+  --token wpat_xxxxxxxxxxxxxxxx \
+  --project-uuid <项目uuid> \
+  --default
+
+# 2. 把某个项目窗口绑定到这个连接（写项目内 wepivot.config.json）
+node bin/wepivot.js profile bind <连接名> --project ~/workspace/project/<项目目录>
+
+# 3. 立即全量扫描一次，生成当前待办卡片
+node bin/wepivot.js sync --profile <连接名>
+
+# 4. 安装后台常驻（macOS launchd：自动监控全部连接、崩溃自动拉起）
+node bin/wepivot.js service install
+
+# 5. 查看状态 / 队列
+node bin/wepivot.js status --all
+node bin/wepivot.js queue --profile <连接名>
+```
+
+## 多连接与按窗口绑定
+
+- 所有连接存在 `~/.wepivot/config.json` 的 `profiles` 下，Token 仅本机 600 权限保存。
+- 解析顺序：`--profile` > 环境变量 `WEPIVOT_PROFILE` > 窗口绑定文件 > 默认连接 > 第一个连接。
+- 窗口绑定文件（按优先级）：`<项目>/wepivot.config.json`、`<项目>/.wepivot/workspace.json`、`<项目>/.vscode/settings.json` 的 `wepivot.profile`。
+- 每个连接的状态、队列、收件箱互相隔离：`~/.wepivot/state-<name>.json`、`inbox/<name>/`。
+- 常用命令：
+
+```bash
+wepivot profile list                 # 查看所有连接（* 为默认）
+wepivot profile use other            # 切默认连接
+wepivot profile show <连接名>        # 查看单个连接（Token 脱敏）
+wepivot profile remove other
+wepivot daemon --profile <连接名>    # 只跑某个连接
+wepivot daemon --stop                # 停止全部连接
+```
+
+## 平台规则同步（连接后第一步）
+
+Agent 连上后必须先拉取平台规则，后续分析与实施都以它为准（本地规则文件冲突时以平台规则优先）：
+
+- 平台接口：`GET /api/open/agent/instructions.md`（规则全文）与 `GET /api/open/agent/spec`（Open Spec JSON）
+- 本地缓存：`~/.wepivot/rules/<连接名>/instructions.md` / `spec.json` / `meta.json`
+- 触发时机：
+  1. MCP `initialize`：自动拉取并把规则全文注入会话 `instructions`，Agent 一开始就拿到规则；
+  2. daemon 启动：拉取一次，之后每 6 小时自动刷新；
+  3. 任务卡片头部：提示执行前先调用 `wepivot_get_rules`；
+  4. 手动：`wepivot rules`（查看）/ `wepivot rules --refresh`（强制刷新）。
+
+```bash
+wepivot rules                 # 查看当前连接的平台规则（缓存 6 小时）
+wepivot rules --refresh       # 强制重新拉取
+```
+
+MCP 提供 `wepivot_get_rules { refresh?, include_spec? }`，返回规则全文、spec 版本、抓取时间与本地路径。
+
+## 一键导入（推荐）
+
+在平台把「服务地址 / Token / project_uuid / 项目名称」整段复制，然后：
+
+```bash
+wepivot profile import                    # 读取系统剪贴板，自动解析并导入
+wepivot profile import --text "..."       # 直接给一段文本
+wepivot profile import --file conn.txt    # 从文件读取
+```
+
+解析规则：
+
+- 键名支持中英文：`服务地址 / 接口地址 / domain`、`请求头鉴权 / Authorization / token`、
+  `project_uuid / 项目uuid`、`项目名称 / label / 连接名 / name`；
+- Token 支持 `wpat_...` 裸 Token 与 `Authorization: Bearer ...`；
+- `project_uuid` 支持 32 位无横线或带横线 UUID，自动归一化；
+- 连接名未给时会按项目名推导（无法推导则用 `proj-<uuid前缀>`）；
+- 缺项会提示补全，不会写半截配置。
+
+编辑器里等价命令：`WePivot: 从剪贴板导入连接`（解析结果确认后自动绑定当前窗口并写 MCP）。
+
+## 编辑器扩展（推荐）
+
+`extension/` 是一个标准 VS Code 系扩展（Trae / Cursor / WorkBuddy 通用），安装后：
+
+- 状态栏显示「当前窗口连接 + 待处理数」，点击查看任务队列；
+- 命令面板提供：`WePivot: 配置当前窗口连接`、`切换连接`、`启动/停止后台监控`、`立即同步任务`、`查看任务队列`、`查看监控日志`；
+- 绑定连接时自动把该窗口的 MCP 配置写到 `.trae/mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json`（带 `--profile` 与 `--project`，保证不同窗口用不同 Token）；
+- Token 同时存入编辑器 SecretStorage，配置文件仍是本机 600。
+
+安装（开发模式，符号链接）：
+
+```bash
+./scripts/install-extension.sh    # 写入 ~/.trae-cn / ~/.cursor / ~/.workbuddy 的 extensions
+```
+
+重启编辑器 → 扩展列表确认「wepivot-agent」→ 命令面板执行「WePivot: 配置当前窗口连接」。
+如需打包 VSIX 分发：`npx @vscode/vsce package`（在 `extension/` 目录执行）。
+
+## 编辑器接入（手动 / 其他编辑器）
+
+一条命令写完 MCP 配置 + 规则文件（规则会告诉编辑器里的 Agent 认领/审批/测试/回传规范）：
+
+```bash
+# Trae（写入用户级 ~/.trae-cn/mcp.json；加 --project 则写项目级 .trae/mcp.json）
+wepivot install --editor trae --user --project ~/workspace/project/<项目目录>
+
+# Cursor（用户级 ~/.cursor/mcp.json；项目级 .cursor/mcp.json + .cursor/rules/wepivot.mdc）
+wepivot install --editor cursor --user --project ~/workspace/project/<项目目录>
+
+# WorkBuddy（用户级 ~/.workbuddy/mcp.json + 项目 AGENTS.md）
+wepivot install --editor workbuddy --user --project ~/workspace/project/<项目目录>
+
+# 其它支持 MCP 的编辑器：打印通用 JSON，粘贴到它的 MCP 设置里
+wepivot install --editor generic
+```
+
+写入的 MCP 配置形如：
+
+```json
+{
+  "mcpServers": {
+    "wepivot": {
+      "command": "/usr/local/bin/node",
+      "args": ["<核心目录>/bin/wepivot.js", "mcp", "--profile", "<连接名>", "--project", "<项目目录>"],
+      "env": { "WEPIVOT_HOME": "<用户目录>/.wepivot" }
+    }
+  }
+}
+```
+
+重启编辑器后，在 MCP 面板应能看到 `wepivot`；让 Agent 先调用 `wepivot_status` 验证。
+
+> 如果编辑器只支持 SSE/HTTP 形式，可继续用 CLI：`wepivot sync` + `wepivot queue`，
+> 卡片在 `inbox/` 下，Agent 读取卡片后照规则执行即可。
+
+## 自动分发（可选）
+
+```bash
+# 每张卡片生成后执行自定义命令（可通知企微、调用 CLI Agent、打开编辑器）
+wepivot profile add --name <连接名> --domain ... --token ... \
+  --dispatch-command 'echo "$WEPIVOT_DEMAND_CODE $WEPIVOT_TASK_FILE" >> ~/.wepivot/dispatch.log' \
+  --open-editor trae
+```
+
+可用环境变量：`WEPIVOT_DEMAND_ID`、`WEPIVOT_DEMAND_CODE`、`WEPIVOT_STAGE`、`WEPIVOT_TASK_FILE`、
+`WEPIVOT_PAYLOAD_FILE`、`WEPIVOT_DOMAIN`。钩子输出写到 `~/.wepivot/logs/dispatch-<id>.log`。
+
+## 命令一览
+
+| 命令 | 作用 |
+| --- | --- |
+| `wepivot profile add / list / use / remove / bind` | 多连接管理；`bind` 把项目窗口绑定到某个连接 |
+| `wepivot profile import [--text/--file]` | 从剪贴板 / 文本 / 文件一键解析并导入连接 |
+| `wepivot init` | `profile add` 的简写（兼容旧用法） |
+| `wepivot config` | 查看当前连接配置（Token 脱敏） |
+| `wepivot ping` | 平台连通性自检 |
+| `wepivot rules [--refresh]` | 查看/强制刷新平台下发的 Agent 规则 |
+| `wepivot status [--all] [--json]` | daemon、游标、队列、心跳；`--all` 看全部连接 |
+| `wepivot sync [--force]` | 立即全量扫描并分发（`--force` 忽略指纹重复） |
+| `wepivot daemon [--profile x]` | 前台常驻（不传则跑全部连接） |
+| `wepivot daemon --stop` | 停止常驻 |
+| `wepivot queue [--all] [--json]` | 本地队列 |
+| `wepivot ack --id 21 [--note ...]` | 本地标记已处理 |
+| `wepivot dispatch --id 21` | 手动分发单个需求 |
+| `wepivot download --id 21 --attachment-id 5` | 下载附件 |
+| `wepivot mcp [--profile x] [--project dir]` | MCP stdio 服务（编辑器调用） |
+| `wepivot install --editor ... [--profile x]` | 写编辑器 MCP 配置 + 规则 |
+| `wepivot service install\|uninstall\|status` | 后台常驻管理（macOS launchd） |
+
+## MCP 工具
+
+`wepivot_get_rules`、`wepivot_ping`、`wepivot_status`、`wepivot_list_demands`、`wepivot_get_demand`、
+`wepivot_claim_analysis`、`wepivot_submit_analysis`、`wepivot_estimate`、
+`wepivot_claim_implementation`、`wepivot_work_logs`、`wepivot_complete_implementation`、
+`wepivot_release`、`wepivot_poll_events`、`wepivot_queue`、`wepivot_ack`、
+`wepivot_documents`、`wepivot_download_attachment`。
+
+409 冲突会以 `{ ok:false, conflict:true }` 返回，Agent 应立即跳过该需求。
+
+## 配置项（`~/.wepivot/config.json`）
+
+多连接结构（Token 仅本机保存，文件权限 600）：
+
+```json
+{
+  "default_profile": "<连接名>",
+  "profiles": {
+    "<连接名>": {
+      "label": "<项目名>",
+      "domain": "https://<平台域名>",
+      "token": "wpat_xxx",
+      "project_uuid": "<项目uuid>",
+      "inbox_dir": "~/workspace/ai/wepivot-agent/inbox/<连接名>",
+      "dispatch": { "command": "", "open_editor": "" }
+    }
+  },
+  "poll": { "wait_seconds": 20, "idle_backoff_ms": 1000, "max_backoff_ms": 60000 },
+  "sync_interval_ms": 300000,
+  "stages": { "analysis": "pending_analysis,rejected", "implementation": "approved" }
+}
+```
+
+项目级窗口绑定只需要极简文件 `wepivot.config.json`：
+
+```json
+{ "profile": "<连接名>" }
+```
+
+其它可选覆盖：环境变量 `WEPIVOT_HOME`（配置根目录）、`WEPIVOT_PROFILE`（当前连接）、
+`--profile` / `--project` 命令行参数。
+
+## 目录结构
+
+```
+wepivot-agent/
+├── bin/wepivot.js          # 入口
+├── src/
+│   ├── cli.js              # 命令解析（profile / daemon / mcp / install ...）
+│   ├── config.js           # 多连接配置（600）+ 窗口绑定解析
+│   ├── api.js              # 平台接口封装
+│   ├── parse.js            # 剪贴板 / 文本参数解析（一键导入）
+│   ├── rules.js            # 平台规则拉取与缓存
+│   ├── state.js            # 按连接隔离的游标 / 队列 / 单实例锁
+│   ├── tasks.js            # 任务卡片渲染与分发
+│   ├── sync.js             # 全量扫描
+│   ├── daemon.js           # 长轮询守护（可同时跑多个连接）
+│   └── mcp.js              # MCP stdio 服务
+├── extension/              # 编辑器扩展（Trae / Cursor / WorkBuddy）
+├── scripts/
+│   ├── setup.sh            # 一键配置
+│   └── install-extension.sh
+├── templates/agent-rules.md
+└── inbox/<连接名>/         # 运行时生成：analysis/ implementation/ attachments/ queue/
+```
+
+## 常见问题
+
+- **409 冲突**：说明别的 Agent 已认领，跳过即可，不要重试抢占。
+- **401/403**：Token 失效或权限不足，重新执行 `wepivot profile import` 换 Token（或编辑器「从剪贴板导入连接」）。
+- **daemon 没反应**：`wepivot status` 看 pid 与心跳；日志在 `~/.wepivot/logs/daemon.log`。
+- **重复分发**：daemon 用「阶段 + 状态 + 更新时间 + 附件数」指纹去重，内容没变不会重复打扰。
+- **不想自动打开编辑器**：配置里把 `dispatch.open_editor` 置空即可。
+- **规则更新了怎么办**：`wepivot rules --refresh`，或让 Agent 调用 `wepivot_get_rules { refresh: true }`。
+- **Windows**：用「任务计划程序」或 `nssm` 托管 `node <项目目录>\bin\wepivot.js daemon`。

@@ -1,0 +1,667 @@
+// 命令行入口：多连接（profile）管理 + 监控 / 分发 / MCP / 编辑器接入
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { execFileSync } = require('child_process');
+const {
+  CONFIG_PATH,
+  HOME_DIR,
+  loadConfig,
+  loadRaw,
+  addProfile,
+  setDefaultProfile,
+  removeProfile,
+  bindWorkspace,
+  listProfiles,
+  ensureDir,
+  requireConfig
+} = require('./config');
+const { WepivotApi } = require('./api');
+const { loadState, saveState, readPid, isRunning, stopProfile } = require('./state');
+const { syncOnce } = require('./sync');
+const { dispatchDemand } = require('./tasks');
+const { runDaemons } = require('./daemon');
+
+const BIN = path.resolve(__dirname, '..', 'bin', 'wepivot.js');
+const TEMPLATE_RULES = path.resolve(__dirname, '..', 'templates', 'agent-rules.md');
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token.startsWith('--')) {
+      const key = token.slice(2);
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith('--')) {
+        flags[key] = true;
+      } else {
+        flags[key] = next;
+        i += 1;
+      }
+    } else {
+      positional.push(token);
+    }
+  }
+  return { positional, flags };
+}
+
+function help() {
+  console.log(`WePivot 任务代理（wepivot）
+
+多连接（每个编辑器窗口可绑定不同项目 / Token）：
+  wepivot profile add --name <连接名> --domain https://<域名> --token <wpat_xxx> --project-uuid <项目uuid> [--label 项目名] [--inbox-dir <dir>] [--default]
+  wepivot profile import [--text "..."] [--file <path>] [--name <连接名>]
+                                             从剪贴板（默认）/ 文本 / 文件自动解析并导入连接
+  wepivot profile list [--json]
+  wepivot profile use <name>                设为默认连接
+  wepivot profile remove <name>
+  wepivot profile bind <name> [--project <dir>]   把某个项目窗口绑定到该连接
+  wepivot profile show [name]
+
+运行：
+  wepivot rules [--refresh] [--json] [--profile <name>]
+                                             拉取/查看平台下发的 Agent 规则（连接后第一步）
+  wepivot status [--profile <name>] [--json]
+  wepivot ping [--profile <name>]
+  wepivot sync [--profile <name>] [--force]
+  wepivot daemon [--profile <name>]          常驻长轮询（不传则跑全部连接）
+  wepivot daemon --stop [--profile <name>]   停止常驻
+  wepivot queue [--profile <name>] [--all] [--json]
+  wepivot ack --id <id> [--profile <name>] [--note x]
+  wepivot dispatch --id <id> [--profile <name>] [--force]
+  wepivot download --id <id> --attachment-id <aid> [--profile <name>]
+
+编辑器 / 服务：
+  wepivot mcp [--profile <name>]             MCP stdio 服务（编辑器调用）
+  wepivot install --editor <trae|cursor|workbuddy|generic> [--profile <name>] [--project <dir>] [--user]
+  wepivot service install|uninstall|status
+
+未传 --profile 时按以下顺序解析：环境变量 WEPIVOT_PROFILE → 当前目录窗口绑定
+（wepivot.config.json / .wepivot/workspace.json / .vscode/settings.json）→ 默认连接。
+`);
+}
+
+function maskToken(token) {
+  if (!token) return '';
+  if (token.length <= 12) return `${token.slice(0, 3)}***`;
+  return `${token.slice(0, 8)}***${token.slice(-4)}`;
+}
+
+function loadCfg(flags) {
+  return loadConfig({
+    profile: flags.profile ? String(flags.profile) : undefined,
+    workspace: flags.project ? path.resolve(String(flags.project)) : process.cwd()
+  });
+}
+
+async function cmdProfile(positional, flags) {
+  const action = positional[1] || 'list';
+
+  if (action === 'list') {
+    const items = listProfiles();
+    if (flags.json) {
+      console.log(JSON.stringify(items, null, 2));
+      return;
+    }
+    if (!items.length) {
+      console.log(`还没有连接配置。执行：wepivot profile add --name <连接名> --domain <平台域名> --token <Token> --project-uuid <项目uuid>`);
+      return;
+    }
+    for (const item of items) {
+      const mark = item.is_default ? '*' : ' ';
+      console.log(`${mark} ${item.name.padEnd(14)} ${item.domain}  ${item.project_uuid || '-'}  ${item.label}`);
+    }
+    console.log('（* 为默认连接）');
+    return;
+  }
+
+  if (action === 'show') {
+    const cfg = loadCfg({ ...flags, profile: positional[2] || flags.profile });
+    console.log(JSON.stringify({ ...cfg, token: maskToken(cfg.token), has_token: Boolean(cfg.token) }, null, 2));
+    return;
+  }
+
+  if (action === 'add') {
+    if (!flags.name) throw new Error('缺少 --name');
+    const saved = addProfile({
+      name: String(flags.name),
+      domain: flags.domain ? String(flags.domain).replace(/\/+$/, '') : undefined,
+      token: flags.token ? String(flags.token) : undefined,
+      project_uuid: flags['project-uuid'] ? String(flags['project-uuid']) : undefined,
+      label: flags.label ? String(flags.label) : undefined,
+      inbox_dir: flags['inbox-dir'] ? String(flags['inbox-dir']) : undefined,
+      dispatch: {
+        command: flags['dispatch-command'] ? String(flags['dispatch-command']) : '',
+        open_editor: flags['open-editor'] ? String(flags['open-editor']) : ''
+      },
+      setDefault: Boolean(flags.default) || Boolean(flags['set-default'])
+    });
+    console.log(`已保存连接「${flags.name}」→ ${CONFIG_PATH}（600）`);
+    console.log(`  域名：${saved.domain}`);
+    console.log(`  Token：${maskToken(saved.token)}`);
+    console.log(`  项目：${saved.project_uuid || '（未指定）'}`);
+    if (flags['skip-ping']) return;
+    try {
+      const cfg = loadConfig({ profile: String(flags.name) });
+      const ping = await new WepivotApi(cfg).ping();
+      console.log('自检：ping 成功');
+      const projects = (ping && ping.projects) || [];
+      if (projects.length) {
+        console.log(`  可见项目：${projects.map((p) => `${p.name}(${p.uuid})`).join('，')}`);
+      }
+    } catch (err) {
+      console.log(`自检失败：${err.message}`);
+    }
+    return;
+  }
+
+  if (action === 'import') {
+    const { parseConnectionText, readClipboard } = require('./parse');
+    let text = '';
+    if (flags.text) text = String(flags.text);
+    else if (flags.file) text = fs.readFileSync(path.resolve(String(flags.file)), 'utf8');
+    else text = readClipboard();
+
+    const parsed = parseConnectionText(text, { name: flags.name, label: flags.label });
+    if (parsed.missing.length) {
+      throw new Error(
+        `未能解析出：${parsed.missing.join('、')}。请确认粘贴内容包含服务地址、Token 与 project_uuid`
+      );
+    }
+    const saved = addProfile({
+      name: parsed.name,
+      domain: parsed.domain,
+      token: parsed.token,
+      project_uuid: parsed.project_uuid,
+      label: parsed.label,
+      setDefault: true
+    });
+    console.log(`已导入连接「${parsed.name}」（${parsed.label}）`);
+    console.log(`  域名：${saved.domain}`);
+    console.log(`  Token：${maskToken(saved.token)}`);
+    console.log(`  项目：${saved.project_uuid}`);
+    if (flags['skip-ping']) return;
+    try {
+      const cfg = loadConfig({ profile: parsed.name });
+      const ping = await new WepivotApi(cfg).ping();
+      console.log('自检：ping 成功');
+      const projects = (ping && ping.projects) || [];
+      if (projects.length) {
+        console.log(`  可见项目：${projects.map((p) => `${p.name}(${p.uuid})`).join('，')}`);
+      }
+    } catch (err) {
+      console.log(`自检失败：${err.message}`);
+    }
+    return;
+  }
+
+  if (action === 'use') {
+    if (!positional[2]) throw new Error('缺少连接名');
+    setDefaultProfile(positional[2]);
+    console.log(`默认连接已切换为「${positional[2]}」`);
+    return;
+  }
+
+  if (action === 'remove') {
+    if (!positional[2]) throw new Error('缺少连接名');
+    removeProfile(positional[2]);
+    console.log(`已删除连接「${positional[2]}」`);
+    return;
+  }
+
+  if (action === 'bind') {
+    const name = positional[2] || flags.profile;
+    if (!name) throw new Error('缺少连接名');
+    const raw = loadRaw();
+    if (!raw.profiles[name]) throw new Error(`连接「${name}」不存在`);
+    const dir = path.resolve(String(flags.project || process.cwd()));
+    const file = bindWorkspace(dir, name);
+    console.log(`窗口已绑定：${dir} → ${name}（${file}）`);
+    return;
+  }
+
+  throw new Error(`未知 profile 子命令：${action}`);
+}
+
+async function cmdInit(flags) {
+  if (!flags.name) flags.name = flags.profile || 'default';
+  return cmdProfile(['profile', 'add'], flags);
+}
+
+async function cmdConfig(flags) {
+  const cfg = loadCfg(flags);
+  console.log(
+    JSON.stringify({ ...cfg, token: maskToken(cfg.token), has_token: Boolean(cfg.token) }, null, 2)
+  );
+}
+
+async function cmdPing(flags) {
+  const cfg = requireConfig(loadCfg(flags));
+  console.log(JSON.stringify(await new WepivotApi(cfg).ping(), null, 2));
+}
+
+async function cmdRules(flags) {
+  const cfg = requireConfig(loadCfg(flags));
+  const { ensureRules } = require('./rules');
+  const rules = await ensureRules(cfg, new WepivotApi(cfg), { force: Boolean(flags.refresh) });
+  if (flags.json) {
+    console.log(
+      JSON.stringify(
+        {
+          profile: cfg.name,
+          fetched_at: rules.meta.fetched_at || '',
+          spec_version: rules.meta.spec_version || '',
+          refreshed: rules.refreshed,
+          local_file: path.join(rules.dir, 'instructions.md'),
+          instructions: rules.instructions || '',
+          error: rules.error || ''
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  console.log(
+    `连接：${cfg.name}｜spec：${rules.meta.spec_version || '-'}｜拉取时间：${rules.meta.fetched_at || '-'}${
+      rules.refreshed ? '（本次已刷新）' : '（使用缓存）'
+    }`
+  );
+  console.log(`本地文件：${path.join(rules.dir, 'instructions.md')}`);
+  if (rules.error) console.log(`注意：${rules.error}`);
+  console.log('---');
+  console.log(rules.instructions || '（平台未返回规则文本）');
+}
+
+function cmdStatus(flags) {
+  if (flags.all || flags.json) {
+    const profiles = listProfiles();
+    const payload = profiles.map((item) => {
+      const state = loadState(item.name);
+      const pid = readPid(item.name);
+      return {
+        profile: item.name,
+        label: item.label,
+        domain: item.domain,
+        project_uuid: item.project_uuid,
+        is_default: item.is_default,
+        daemon_running: isRunning(pid),
+        pid: pid || null,
+        cursor: state.cursor,
+        last_event_at: state.last_event_at,
+        last_sync_at: state.last_sync_at,
+        heartbeat_at: state.heartbeat_at,
+        queue_pending: Object.values(state.queue || {}).filter((q) => !q.acked).length,
+        queue_total: Object.keys(state.queue || {}).length,
+        stats: state.stats,
+        inbox_dir: item.inbox_dir
+      };
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(flags.all ? payload : payload.find((p) => p.profile === loadCfg(flags).name), null, 2));
+    } else {
+      for (const item of payload) {
+        console.log(
+          `${item.daemon_running ? '●' : '○'} ${item.profile.padEnd(14)} 游标 ${String(item.cursor).padEnd(6)} 待处理 ${item.queue_pending}  心跳 ${item.heartbeat_at || '-'}`
+        );
+      }
+    }
+    return;
+  }
+
+  const cfg = loadCfg(flags);
+  const state = loadState(cfg.name);
+  const pid = readPid(cfg.name);
+  const items = Object.values(state.queue || {});
+  console.log('WePivot 本地状态');
+  console.log(`  连接：${cfg.name}（${cfg.label}）`);
+  console.log(`  域名：${cfg.domain || '（未配置）'}`);
+  console.log(`  项目：${cfg.project_uuid || '-'}`);
+  console.log(`  daemon：${isRunning(pid) ? `运行中（pid=${pid}）` : '未运行'}`);
+  console.log(`  游标：${state.cursor}`);
+  console.log(`  最近事件：${state.last_event_at || '-'}`);
+  console.log(`  最近扫描：${state.last_sync_at || '-'}`);
+  console.log(`  心跳：${state.heartbeat_at || '-'}`);
+  console.log(`  队列：${items.filter((item) => !item.acked).length} 待处理 / ${items.length} 总计`);
+  console.log(`  收件箱：${cfg.inbox_dir}`);
+  if (state.stats) console.log(`  统计：${JSON.stringify(state.stats)}`);
+}
+
+async function cmdSync(flags) {
+  const cfg = requireConfig(loadCfg(flags));
+  const api = new WepivotApi(cfg);
+  const state = loadState(cfg.name);
+  const out = await syncOnce(api, cfg, state, {
+    force: Boolean(flags.force),
+    log: (msg) => console.log(msg)
+  });
+  saveState(cfg.name, state);
+  console.log(
+    `[${cfg.name}] 分发 ${out.dispatched}，跳过 ${out.skipped}，失败 ${out.failed}；收件箱 ${cfg.inbox_dir}`
+  );
+}
+
+async function cmdDaemon(flags) {
+  if (flags.stop) {
+    const names = flags.profile ? [String(flags.profile)] : listProfiles().map((p) => p.name);
+    for (const name of names) {
+      const out = stopProfile(name);
+      console.log(`[${name}] ${out.ok ? `已停止 pid=${out.pid}` : '未运行或停止失败'}`);
+    }
+    return;
+  }
+
+  const profiles = flags.profile
+    ? [loadConfig({ profile: String(flags.profile), workspace: process.cwd() })]
+    : listProfiles().map((p) => loadConfig({ profile: p.name }));
+  if (!profiles.length) throw new Error('还没有连接配置，先执行 wepivot profile add');
+  const cfgs = profiles.map((cfg) => requireConfig(cfg));
+  await runDaemons(cfgs);
+}
+
+function cmdQueue(flags) {
+  const cfg = loadCfg(flags);
+  const state = loadState(cfg.name);
+  const items = Object.values(state.queue || {})
+    .filter((item) => flags.all || !item.acked)
+    .sort((a, b) => String(a.dispatched_at).localeCompare(String(b.dispatched_at)));
+
+  if (flags.json) {
+    console.log(JSON.stringify({ profile: cfg.name, items }, null, 2));
+    return;
+  }
+  if (!items.length) {
+    console.log(`[${cfg.name}] 队列为空`);
+    return;
+  }
+  for (const item of items) {
+    console.log(`${item.acked ? '✓' : '•'} #${item.id} ${item.code || ''} [${item.stage}] ${item.title || ''} → ${item.card}`);
+  }
+}
+
+function cmdAck(flags) {
+  if (!flags.id) throw new Error('缺少 --id');
+  const cfg = loadCfg(flags);
+  const state = loadState(cfg.name);
+  const key = String(flags.id);
+  if (!state.queue[key]) throw new Error(`[${cfg.name}] 队列中没有 #${flags.id}`);
+  state.queue[key].acked = true;
+  state.queue[key].ack_note = flags.note || '';
+  state.queue[key].acked_at = new Date().toISOString();
+  saveState(cfg.name, state);
+  console.log(`[${cfg.name}] 已标记 #${flags.id} 为已处理`);
+}
+
+async function cmdDownload(flags) {
+  const cfg = requireConfig(loadCfg(flags));
+  if (!flags.id || !flags['attachment-id']) throw new Error('缺少 --id 或 --attachment-id');
+  const api = new WepivotApi(cfg);
+  const demand = await api.getDemand(flags.id);
+  const att = ((demand && demand.attachments) || []).find(
+    (item) => String(item.id) === String(flags['attachment-id'])
+  );
+  const name = (att && (att.file_name || att.name)) || `attachment-${flags['attachment-id']}`;
+  const dir = flags.out || path.join(cfg.inbox_dir, 'attachments', String(flags.id));
+  ensureDir(dir);
+  const file = path.join(dir, path.basename(name));
+  const { buffer } = await api.downloadAttachment(flags.id, flags['attachment-id']);
+  fs.writeFileSync(file, buffer);
+  console.log(`已下载：${file}（${buffer.length} 字节）`);
+}
+
+function cmdMcp(flags) {
+  const cfg = requireConfig(loadCfg(flags));
+  const { startMcp } = require('./mcp');
+  startMcp(cfg);
+}
+
+// ---- 编辑器接入 ----
+const EDITOR_PATHS = {
+  cursor: {
+    user: path.join(os.homedir(), '.cursor', 'mcp.json'),
+    project: path.join('.cursor', 'mcp.json'),
+    rules: path.join('.cursor', 'rules', 'wepivot.mdc')
+  },
+  trae: {
+    user: path.join(os.homedir(), '.trae-cn', 'mcp.json'),
+    project: path.join('.trae', 'mcp.json'),
+    rules: path.join('.trae', 'rules', 'wepivot.md')
+  },
+  workbuddy: {
+    user: path.join(os.homedir(), '.workbuddy', 'mcp.json'),
+    project: path.join('.workbuddy', 'mcp.json'),
+    rules: 'AGENTS.md'
+  }
+};
+
+function mcpSnippet(profileName) {
+  const args = [BIN, 'mcp'];
+  if (profileName) args.push('--profile', profileName);
+  return {
+    mcpServers: {
+      wepivot: {
+        command: process.execPath,
+        args,
+        env: { WEPIVOT_HOME: HOME_DIR }
+      }
+    }
+  };
+}
+
+function mergeMcpConfig(file, profileName, dryRun) {
+  let current = {};
+  try {
+    current = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (_err) {
+    current = {};
+  }
+  current.mcpServers = { ...(current.mcpServers || {}), ...mcpSnippet(profileName).mcpServers };
+  if (!dryRun) {
+    ensureDir(path.dirname(file));
+    fs.writeFileSync(file, `${JSON.stringify(current, null, 2)}\n`, 'utf8');
+  }
+  return current;
+}
+
+function cmdInstall(flags) {
+  const editor = String(flags.editor || 'generic').toLowerCase();
+  const scope = flags.user ? 'user' : 'project';
+  const projectDir = path.resolve(String(flags.project || process.cwd()));
+  const dryRun = Boolean(flags['dry-run']);
+  const profileName = flags.profile ? String(flags.profile) : '';
+
+  if (editor === 'generic') {
+    console.log('通用 MCP 配置（粘贴到支持 MCP 的编辑器设置里）：');
+    console.log(JSON.stringify(mcpSnippet(profileName), null, 2));
+    return;
+  }
+
+  const paths = EDITOR_PATHS[editor];
+  if (!paths) throw new Error(`未知编辑器：${editor}（支持 trae / cursor / workbuddy / generic）`);
+
+  const mcpFile = scope === 'user' ? paths.user : path.join(projectDir, paths.project);
+  mergeMcpConfig(mcpFile, profileName, dryRun);
+  if (editor === 'trae' && scope === 'user') {
+    mergeMcpConfig(path.join(os.homedir(), '.trae', 'mcp.json'), profileName, dryRun);
+  }
+
+  const rulesTarget = path.join(projectDir, paths.rules);
+  if (!dryRun) {
+    ensureDir(path.dirname(rulesTarget));
+    const body = fs.existsSync(TEMPLATE_RULES)
+      ? fs.readFileSync(TEMPLATE_RULES, 'utf8')
+      : '# WePivot 任务代理\n';
+    if (paths.rules === 'AGENTS.md' && fs.existsSync(rulesTarget)) {
+      const old = fs.readFileSync(rulesTarget, 'utf8');
+      if (!old.includes('WePivot 任务代理')) fs.writeFileSync(rulesTarget, `${old}\n${body}\n`, 'utf8');
+    } else {
+      fs.writeFileSync(rulesTarget, body, 'utf8');
+    }
+  }
+
+  console.log(`${dryRun ? '[dry-run] ' : ''}已配置 ${editor}（${scope}${profileName ? `，连接 ${profileName}` : ''}）`);
+  console.log(`  MCP 配置：${mcpFile}`);
+  console.log(`  规则文件：${rulesTarget}`);
+}
+
+// ---- 后台常驻（macOS launchd）----
+const PLIST_LABEL = 'com.wepivot.agent';
+const PLIST_PATH = path.join(os.homedir(), 'Library', 'LaunchAgents', `${PLIST_LABEL}.plist`);
+
+function plistBody() {
+  const logDir = path.join(HOME_DIR, 'logs');
+  ensureDir(logDir);
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>${PLIST_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${process.execPath}</string>
+    <string>${BIN}</string>
+    <string>daemon</string>
+  </array>
+  <key>WorkingDirectory</key><string>${path.dirname(BIN)}</string>
+  <key>EnvironmentVariables</key>
+  <dict><key>WEPIVOT_HOME</key><string>${HOME_DIR}</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>${path.join(logDir, 'daemon.log')}</string>
+  <key>StandardErrorPath</key><string>${path.join(logDir, 'daemon.err.log')}</string>
+</dict>
+</plist>
+`;
+}
+
+function cmdService(flags) {
+  const action = flags.action || 'status';
+  if (process.platform !== 'darwin') {
+    console.log('非 macOS：请用 systemd / supervisor 托管以下命令（每个连接一个进程）：');
+    console.log(`  ${process.execPath} ${BIN} daemon --profile <name>`);
+    return;
+  }
+
+  if (action === 'install') {
+    ensureDir(path.dirname(PLIST_PATH));
+    fs.writeFileSync(PLIST_PATH, plistBody(), 'utf8');
+    const uid = process.getuid ? process.getuid() : 501;
+    try {
+      execFileSync('launchctl', ['bootstrap', `gui/${uid}`, PLIST_PATH], { stdio: 'ignore' });
+    } catch (_err) {
+      try {
+        execFileSync('launchctl', ['load', '-w', PLIST_PATH], { stdio: 'ignore' });
+      } catch (_err2) {
+        /* 已加载 */
+      }
+    }
+    try {
+      execFileSync('launchctl', ['kickstart', '-k', `gui/${uid}/${PLIST_LABEL}`], { stdio: 'ignore' });
+    } catch (_err) {
+      /* ignore */
+    }
+    console.log(`已安装常驻服务：${PLIST_PATH}（自动监控全部连接）`);
+    console.log(`日志：${path.join(HOME_DIR, 'logs', 'daemon.log')}`);
+    return;
+  }
+
+  if (action === 'uninstall') {
+    const uid = process.getuid ? process.getuid() : 501;
+    try {
+      execFileSync('launchctl', ['bootout', `gui/${uid}/${PLIST_LABEL}`], { stdio: 'ignore' });
+    } catch (_err) {
+      try {
+        execFileSync('launchctl', ['unload', '-w', PLIST_PATH], { stdio: 'ignore' });
+      } catch (_err2) {
+        /* ignore */
+      }
+    }
+    try {
+      fs.unlinkSync(PLIST_PATH);
+    } catch (_err) {
+      /* ignore */
+    }
+    console.log('已卸载常驻服务');
+    return;
+  }
+
+  console.log(`plist：${PLIST_PATH}${fs.existsSync(PLIST_PATH) ? '（已安装）' : '（未安装）'}`);
+  for (const item of listProfiles()) {
+    const pid = readPid(item.name);
+    console.log(`  ${item.name}：${isRunning(pid) ? `运行中 pid=${pid}` : '未运行'}`);
+  }
+}
+
+async function cmdDispatch(flags) {
+  const cfg = requireConfig(loadCfg(flags));
+  if (!flags.id) throw new Error('缺少 --id');
+  const api = new WepivotApi(cfg);
+  const state = loadState(cfg.name);
+  const out = await dispatchDemand(api, cfg, state, flags.id, { force: Boolean(flags.force) });
+  saveState(cfg.name, state);
+  console.log(JSON.stringify(out, null, 2));
+}
+
+async function main(argv) {
+  const { positional, flags } = parseArgs(argv);
+  const command = positional[0] || 'help';
+  try {
+    switch (command) {
+      case 'profile':
+        await cmdProfile(positional, flags);
+        break;
+      case 'init':
+        await cmdInit(flags);
+        break;
+      case 'config':
+        await cmdConfig(flags);
+        break;
+      case 'ping':
+        await cmdPing(flags);
+        break;
+      case 'rules':
+        await cmdRules(flags);
+        break;
+      case 'status':
+        cmdStatus(flags);
+        break;
+      case 'sync':
+        await cmdSync(flags);
+        break;
+      case 'daemon':
+        await cmdDaemon(flags);
+        break;
+      case 'queue':
+        cmdQueue(flags);
+        break;
+      case 'ack':
+        cmdAck(flags);
+        break;
+      case 'download':
+        await cmdDownload(flags);
+        break;
+      case 'mcp':
+        cmdMcp(flags);
+        break;
+      case 'install':
+        cmdInstall(flags);
+        break;
+      case 'service':
+        cmdService({ ...flags, action: positional[1] || flags.action || 'status' });
+        break;
+      case 'dispatch':
+        await cmdDispatch(flags);
+        break;
+      default:
+        help();
+    }
+  } catch (err) {
+    console.error(`错误：${err.message}`);
+    process.exitCode = 1;
+  }
+}
+
+module.exports = { main, parseArgs };

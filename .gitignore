@@ -1,0 +1,7 @@
+# 运行时产物（含项目数据与任务卡片，不提交）
+inbox/
+*.log
+
+# 依赖 / 系统文件
+node_modules/
+.DS_Store

@@ -1,0 +1,24 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4f46e5"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.3"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="118" fill="url(#bg)"/>
+  <rect x="16" y="16" width="480" height="250" rx="118" fill="url(#shine)"/>
+
+  <!-- W：任务流转折线 -->
+  <path d="M120 176 L182 344 L256 208 L330 344 L392 176"
+        fill="none" stroke="#ffffff" stroke-width="46"
+        stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- 在线信号点 -->
+  <circle cx="392" cy="122" r="30" fill="#a7f3d0"/>
+  <circle cx="392" cy="122" r="30" fill="none" stroke="#ffffff" stroke-width="10" stroke-opacity="0.55"/>
+</svg>

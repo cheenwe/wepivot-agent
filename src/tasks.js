@@ -1,0 +1,234 @@
+// 任务卡片渲染与分发：落盘 inbox/ 供编辑器 Agent 读取，可选调用外部命令/打开编辑器
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+const { ensureDir } = require('./config');
+
+const STAGE_LABELS = {
+  analysis: '需求分析',
+  implementation: '批准后实施'
+};
+
+const EDITOR_APPS = {
+  trae: 'Trae',
+  'trae-cn': 'Trae CN',
+  cursor: 'Cursor',
+  code: 'Visual Studio Code',
+  vscode: 'Visual Studio Code'
+};
+
+const STAGE_ACTIONS = {
+  analysis: [
+    '1. `wepivot_claim_analysis` 原子认领（409 表示被其他 Agent 抢占，立即跳过）',
+    '2. `wepivot_get_demand` 读取完整上下文：需求描述、截图、附件、退回意见',
+    '3. 附件用 `wepivot_download_attachment` 下载到本地后再解析',
+    '4. 产出分析与拟改造清单，`wepivot_submit_analysis` 送审（进入 awaiting_approval）',
+    '5. 同主题文档先 `wepivot_documents action=list` 查重，再 `upsert` / `patch` 递增版本，禁止重复建同名文档',
+    '6. `wepivot_estimate` 回填预估工时',
+    '7. 未批准前严禁改代码；中断必须先 `wepivot_release`'
+  ],
+  implementation: [
+    '1. `wepivot_claim_implementation` 原子认领（409 立即跳过）',
+    '2. 核对 `ai_approval_note` / `ai_analysis_markdown` / `ai_proposed_changes`，严格按批准清单实施',
+    '3. 真实执行语法检查、单测、前端构建，禁止虚构通过',
+    '4. 超出批准范围的高风险改造：先 `wepivot_release` 并说明原因重新送审',
+    '5. `wepivot_work_logs` 登记实际工时',
+    '6. `wepivot_complete_implementation` 回传结果（进入 verifying）；public_note 禁止代码路径/表结构/密钥',
+    '7. 完成后把结论回写到本卡片下方「处理记录」并 `wepivot_ack`'
+  ]
+};
+
+function slugify(text, max = 40) {
+  const ascii = String(text || '')
+    .replace(/[^\w\u4e00-\u9fa5-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+  return (ascii || 'demand').slice(0, max);
+}
+
+function stageKeyOf(demand) {
+  const stage = String((demand && demand.ai_stage) || '');
+  if (['pending_analysis', 'rejected'].includes(stage)) return 'analysis';
+  if (stage === 'approved') return 'implementation';
+  return '';
+}
+
+function fingerprintOf(demand) {
+  return JSON.stringify([
+    demand.ai_stage,
+    demand.status,
+    demand.updated_at,
+    (demand.ai_approval_note || '').length,
+    (demand.attachments || []).length,
+    (demand.image_urls || []).length,
+    (demand.ai_analysis_markdown || '').length
+  ]);
+}
+
+function renderCard(demand, stageKey, cfg) {
+  const lines = [];
+  const stageLabel = STAGE_LABELS[stageKey] || stageKey;
+  lines.push(`# [${demand.code || `#${demand.id}`}] ${demand.title || '未命名需求'}`);
+  lines.push('');
+  lines.push(`- 需求ID：${demand.id}`);
+  lines.push(`- 连接：${cfg.name}${cfg.label && cfg.label !== cfg.name ? `（${cfg.label}）` : ''}`);
+  lines.push(`- 当前阶段：${stageLabel}（ai_stage=${demand.ai_stage || '-'}，status=${demand.status || '-'}）`);
+  lines.push(`- 项目：${cfg.project_uuid || '-'}`);
+  lines.push(`- 预估工时：${demand.ai_estimated_hours ?? demand.estimated_hours ?? '-'}`);
+  lines.push(`- 更新时间：${demand.updated_at || '-'}`);
+  lines.push(`- 平台地址：${cfg.domain}/`);
+  lines.push(
+    `- 执行前必读：先调用 \`wepivot_get_rules\` 拉取平台最新规则（本地缓存 ~/.wepivot/rules/${cfg.name}/instructions.md），后续实施严格按该规则`
+  );
+
+  if (demand.content) {
+    lines.push('', '## 需求描述', '', String(demand.content).trim());
+  }
+  if (demand.ai_approval_note) {
+    lines.push('', '## 人工审批/退回意见', '', String(demand.ai_approval_note).trim());
+  }
+  if (demand.ai_analysis_markdown) {
+    lines.push('', '## 已有分析（提交/批准版本）', '', String(demand.ai_analysis_markdown).trim());
+  }
+  if (Array.isArray(demand.ai_proposed_changes) && demand.ai_proposed_changes.length) {
+    lines.push('', '## 已批准的改造清单');
+    for (const item of demand.ai_proposed_changes) {
+      lines.push(
+        `- \`${item.target || '-'}\`（${item.action || 'modify'}，风险 ${item.risk || '-'}）：${item.summary || ''}`
+      );
+    }
+  }
+
+  const images = Array.isArray(demand.image_urls) ? demand.image_urls : [];
+  if (images.length) {
+    lines.push('', '## 截图');
+    images.forEach((url, idx) => lines.push(`- 截图${idx + 1}: ${url}`));
+  }
+
+  const attachments = Array.isArray(demand.attachments) ? demand.attachments : [];
+  if (attachments.length) {
+    lines.push('', '## 附件（需下载解析）');
+    for (const att of attachments) {
+      lines.push(
+        `- ${att.file_name || att.name || '附件'}（attachment_id=${att.id}）→ \`wepivot_download_attachment { id: ${demand.id}, attachment_id: ${att.id} }\``
+      );
+    }
+  }
+
+  lines.push('', '## 本阶段动作清单', '', ...(STAGE_ACTIONS[stageKey] || []));
+  lines.push('', '## 处理记录', '', '- （由本地 Agent 追加：结论 / 改动文件 / 测试命令与结果 / 工时）');
+  lines.push('');
+  return lines.join('\n');
+}
+
+function queueDir(cfg) {
+  return path.join(cfg.inbox_dir, 'queue');
+}
+
+function cardPath(cfg, demand, stageKey) {
+  const dir = path.join(cfg.inbox_dir, stageKey);
+  ensureDir(dir);
+  return path.join(dir, `${demand.id}-${slugify(demand.code || demand.title)}.md`);
+}
+
+function runCommand(cfg, env) {
+  const cmd = cfg.dispatch && cfg.dispatch.command;
+  if (!cmd) return '';
+  const logDir = path.join(cfg.home_dir || '.', 'logs');
+  ensureDir(logDir);
+  const logFile = path.join(logDir, `dispatch-${env.WEPIVOT_DEMAND_ID}.log`);
+  const fd = fs.openSync(logFile, 'a');
+  const child = spawn('sh', ['-c', cmd], {
+    detached: true,
+    stdio: ['ignore', fd, fd],
+    env: { ...process.env, ...env }
+  });
+  child.unref();
+  return logFile;
+}
+
+function openEditor(cfg, file) {
+  const raw = (cfg.dispatch && cfg.dispatch.open_editor) || '';
+  if (!raw) return '';
+  const app = EDITOR_APPS[raw.toLowerCase()] || raw;
+  if (process.platform === 'darwin') {
+    const child = spawn('open', ['-a', app, file], { detached: true, stdio: 'ignore' });
+    child.unref();
+    return app;
+  }
+  const bin = raw === 'vscode' ? 'code' : raw;
+  const child = spawn(bin, [file], { detached: true, stdio: 'ignore' });
+  child.unref();
+  return app;
+}
+
+/**
+ * 分发单个需求：拉完整详情 → 写卡片 + 队列 JSON → 可选钩子/打开编辑器
+ */
+async function dispatchDemand(api, cfg, state, demandId, { force = false, source = 'sync' } = {}) {
+  const demand = await api.getDemand(demandId);
+  if (!demand || !demand.id) return { skipped: true, reason: 'not_found' };
+
+  const stageKey = stageKeyOf(demand);
+  if (!stageKey) return { skipped: true, reason: `stage_not_dispatched:${demand.ai_stage}` };
+
+  const fingerprint = fingerprintOf(demand);
+  const existing = state.queue[String(demand.id)];
+  if (!force && existing && existing.fingerprint === fingerprint) {
+    return { skipped: true, reason: 'unchanged' };
+  }
+
+  ensureDir(cfg.inbox_dir);
+  const file = cardPath(cfg, demand, stageKey);
+  fs.writeFileSync(file, renderCard(demand, stageKey, cfg), 'utf8');
+
+  ensureDir(queueDir(cfg));
+  const payloadFile = path.join(queueDir(cfg), `${demand.id}.json`);
+  fs.writeFileSync(
+    payloadFile,
+    `${JSON.stringify({ dispatched_at: new Date().toISOString(), stage: stageKey, demand }, null, 2)}\n`,
+    'utf8'
+  );
+
+  state.queue[String(demand.id)] = {
+    id: demand.id,
+    code: demand.code || '',
+    title: demand.title || '',
+    stage: stageKey,
+    ai_stage: demand.ai_stage,
+    status: demand.status,
+    fingerprint,
+    card: file,
+    payload: payloadFile,
+    dispatched_at: new Date().toISOString(),
+    updated_at: demand.updated_at,
+    acked: false,
+    source
+  };
+  state.stats = state.stats || {};
+  state.stats.dispatched = (state.stats.dispatched || 0) + 1;
+
+  const env = {
+    WEPIVOT_DEMAND_ID: String(demand.id),
+    WEPIVOT_DEMAND_CODE: String(demand.code || ''),
+    WEPIVOT_STAGE: stageKey,
+    WEPIVOT_TASK_FILE: file,
+    WEPIVOT_PAYLOAD_FILE: payloadFile,
+    WEPIVOT_DOMAIN: cfg.domain
+  };
+  const logFile = runCommand(cfg, env);
+  const editor = openEditor(cfg, file);
+
+  return { skipped: false, file, payloadFile, stage: stageKey, logFile, editor };
+}
+
+module.exports = {
+  STAGE_LABELS,
+  stageKeyOf,
+  fingerprintOf,
+  renderCard,
+  dispatchDemand,
+  queueDir
+};

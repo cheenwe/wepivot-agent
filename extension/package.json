@@ -1,0 +1,84 @@
+{
+  "name": "wepivot-agent",
+  "displayName": "wepivot-agent",
+  "description": "按窗口绑定 WePivot 项目与 Agent Token：后台监控需求、分发任务卡片，并通过 MCP 让 Agent 直接认领与回传",
+  "version": "0.2.0",
+  "publisher": "cheenwe",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "wepivot.setup",
+        "title": "WePivot: 配置当前窗口连接"
+      },
+      {
+        "command": "wepivot.importFromClipboard",
+        "title": "WePivot: 从剪贴板导入连接"
+      },
+      {
+        "command": "wepivot.selectProfile",
+        "title": "WePivot: 切换连接"
+      },
+      {
+        "command": "wepivot.startMonitor",
+        "title": "WePivot: 启动后台监控"
+      },
+      {
+        "command": "wepivot.stopMonitor",
+        "title": "WePivot: 停止后台监控"
+      },
+      {
+        "command": "wepivot.syncNow",
+        "title": "WePivot: 立即同步任务"
+      },
+      {
+        "command": "wepivot.showQueue",
+        "title": "WePivot: 查看任务队列"
+      },
+      {
+        "command": "wepivot.openLog",
+        "title": "WePivot: 查看监控日志"
+      }
+    ],
+    "configuration": {
+      "title": "WePivot",
+      "properties": {
+        "wepivot.profile": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "当前窗口绑定的连接名（对应 `wepivot profile list` 中的 name）。留空则读取项目内 `wepivot.config.json` / `.wepivot/workspace.json` 或默认连接。"
+        },
+        "wepivot.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "打开窗口时自动启动该连接的本地后台监控"
+        },
+        "wepivot.coreDir": {
+          "type": "string",
+          "default": "",
+          "description": "wepivot-agent 核心目录，留空自动探测 ~/workspace/ai/wepivot-agent"
+        },
+        "wepivot.writeMcpConfig": {
+          "type": "boolean",
+          "default": true,
+          "description": "绑定连接后自动写入本窗口的 MCP 配置（.trae/mcp.json、.cursor/mcp.json 或 .vscode/mcp.json）"
+        }
+      }
+    }
+  },
+  "icon": "icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cheenwe/wepivot-agent.git"
+  }
+}
