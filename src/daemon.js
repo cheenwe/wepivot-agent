@@ -7,6 +7,7 @@ const { syncOnce } = require('./sync');
 const { dispatchDemand } = require('./tasks');
 const { ensureRules } = require('./rules');
 const { analyzeDemand } = require('./auto');
+const { implementDemand } = require('./implement');
 
 function stamp() {
   const d = new Date();
@@ -97,6 +98,44 @@ async function runOne(cfg, ctx) {
     }
   };
 
+  // ---- 自动实施调度：同一连接串行执行（共享同一工作目录，不能并发）----
+  const implPending = new Set();
+  let implChain = Promise.resolve();
+
+  const scheduleImplement = (demandId, cardFile) => {
+    if (!cfg.auto_implementation || !cfg.auto_implementation.enabled) return;
+    const key = String(demandId);
+    if (implPending.has(key)) return;
+    const entry = state.queue[key];
+    if (entry && entry.impl && ['completed', 'skipped', 'gave_up'].includes(entry.impl.status)) return;
+    implPending.add(key);
+    implChain = implChain.then(async () => {
+      try {
+        const demand = await api.getDemand(demandId);
+        if (!demand) return;
+        if (String(demand.ai_stage) !== 'approved') return;
+        const out = await implementDemand(api, cfg, state, demand, {
+          cardFile: cardFile || (entry && entry.card),
+          log
+        });
+        if (out && out.ok) log(`#${demandId} 自动实施完成`);
+        saveState(cfg.name, state);
+      } catch (err) {
+        log(`自动实施异常：#${demandId} ${err.message}`);
+      } finally {
+        implPending.delete(key);
+      }
+    });
+  };
+
+  const scheduleQueuedImplementation = () => {
+    if (!cfg.auto_implementation || !cfg.auto_implementation.enabled) return;
+    for (const [id, entry] of Object.entries(state.queue || {})) {
+      if (entry.stage !== 'implementation') continue;
+      scheduleImplement(id, entry.card);
+    }
+  };
+
   while (!ctx.stopping) {
     try {
       // 平台规则每 6 小时自动刷新一次，保证后续实施始终按最新规则
@@ -116,6 +155,7 @@ async function runOne(cfg, ctx) {
         saveState(cfg.name, state);
         log(`[sync] 分发 ${out.dispatched}，跳过 ${out.skipped}，失败 ${out.failed}；游标 ${state.cursor}`);
         scheduleQueuedAnalysis();
+        scheduleQueuedImplementation();
       }
 
       // 长轮询会挂起 20 秒，先落心跳，status 里能立刻看到存活
@@ -146,6 +186,7 @@ async function runOne(cfg, ctx) {
             if (!out.skipped) {
               log(`[event] 分发 #${demandId}（${out.stage}）→ ${out.file}`);
               if (out.stage === 'analysis') scheduleAuto(demandId, out.file);
+              if (out.stage === 'implementation') scheduleImplement(demandId, out.file);
             }
           } catch (err) {
             log(`[event] 分发 #${demandId} 失败：${err.message}`);

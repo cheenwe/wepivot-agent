@@ -205,7 +205,10 @@ async function dispatchDemand(api, cfg, state, demandId, { force = false, source
     dispatched_at: new Date().toISOString(),
     updated_at: demand.updated_at,
     acked: false,
-    source
+    source,
+    // 保留自动分析与自动实施的进度，避免重复分发把状态清空
+    auto: existing && existing.auto,
+    impl: existing && existing.impl
   };
   state.stats = state.stats || {};
   state.stats.dispatched = (state.stats.dispatched || 0) + 1;

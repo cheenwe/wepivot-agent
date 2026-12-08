@@ -128,6 +128,11 @@ class WepivotApi {
     return this.request('POST', `/demands/${id}/human_approve`, { body: payload });
   }
 
+  // 人工评审驳回：需用 approver 角色密钥实例化 WepivotApi，普通 Token 会被平台 403
+  humanReject(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/human_reject`, { body: payload });
+  }
+
   // ---- 文档 ----
   async listDocuments(query) {
     const data = await this.request('GET', '/documents', { query });

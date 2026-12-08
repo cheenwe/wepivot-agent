@@ -25,6 +25,7 @@ const { syncOnce } = require('./sync');
 const { dispatchDemand } = require('./tasks');
 const { runDaemons } = require('./daemon');
 const { analyzeDemand } = require('./auto');
+const { implementDemand } = require('./implement');
 
 const BIN = path.resolve(__dirname, '..', 'bin', 'wepivot.js');
 const TEMPLATE_RULES = path.resolve(__dirname, '..', 'templates', 'agent-rules.md');
@@ -66,7 +67,12 @@ function help() {
 运行：
   wepivot auto [--on|--off] [--command "<cmd>"] [--workspace <dir>] [--detect]
   wepivot auto --id <id>                      对单条需求执行一次自动分析
+  wepivot auto --implementation on|off [--impl-command "<cmd>"] [--impl-workspace <dir>]
+               [--impl-timeout <分钟>] [--impl-max-attempts <次数>] [--impl-verify "<cmd1>;;<cmd2>"]
+                                             自动实施（真实改代码，默认关闭）
+  wepivot implement --id <id>                 对单条已批准需求立即执行一次实施
   wepivot approve --id <id> [--note "批准意见"] 人工确认批准（需 WEPIVOT_APPROVER_TOKEN）
+  wepivot reject --id <id> [--note "修改意见"]  人工提出修改意见并驳回重析（需 WEPIVOT_APPROVER_TOKEN）
   wepivot rules [--refresh] [--json] [--profile <name>]
                                              拉取/查看平台下发的 Agent 规则（连接后第一步）
   wepivot status [--profile <name>] [--json]
@@ -305,7 +311,42 @@ function recommendedCommand(bin) {
   return '';
 }
 
-async function cmdApprove(flags) {
+// 实施需要写权限：去掉 plan 模式，保留非交互
+function recommendedImplementCommand(bin) {
+  if (bin === 'cursor-agent') return 'cursor-agent -p --trust "$(cat {prompt})"';
+  if (bin === 'claude') return 'claude -p --permission-mode acceptEdits "$(cat {prompt})"';
+  if (bin === 'codex') return 'codex exec --full-auto "$(cat {prompt})"';
+  return '';
+}
+
+async function cmdImplement(flags) {
+  const cfg = requireConfig(loadCfg(flags));
+  if (!flags.id) throw new Error('缺少 --id');
+  const impl = cfg.auto_implementation || {};
+  if (!impl.command) {
+    throw new Error(
+      "未配置实施命令，先执行：wepivot auto --implementation on --impl-command '<命令>' --impl-workspace <项目目录>"
+    );
+  }
+  if (!impl.workspace) {
+    throw new Error('未配置实施工作目录，先执行：wepivot auto --impl-workspace <项目目录>');
+  }
+  const api = new WepivotApi(cfg);
+  const state = loadState(cfg.name);
+  const demand = await api.getDemand(flags.id);
+  if (!demand) throw new Error(`需求 #${flags.id} 不存在`);
+  const out = await dispatchDemand(api, cfg, state, flags.id, {});
+  const cardFile = out.skipped ? (state.queue[String(flags.id)] || {}).card : out.file;
+  const result = await implementDemand(api, cfg, state, demand, {
+    cardFile,
+    force: true,
+    log: (msg) => console.log(msg)
+  });
+  saveState(cfg.name, state);
+  console.log(JSON.stringify(result, null, 2));
+}
+
+async function cmdHumanDecision(action, flags) {
   const cfg = requireConfig(loadCfg(flags));
   const token = String(process.env.WEPIVOT_APPROVER_TOKEN || '').trim();
   if (!token) {
@@ -313,9 +354,13 @@ async function cmdApprove(flags) {
   }
   if (!flags.id) throw new Error('缺少 --id');
   const api = new WepivotApi({ ...cfg, token });
-  const data = await api.humanApprove(flags.id, {
+  const payload = {
     approval_note: flags.note ? String(flags.note) : undefined
-  });
+  };
+  const data =
+    action === 'reject'
+      ? await api.humanReject(flags.id, payload)
+      : await api.humanApprove(flags.id, payload);
   const demand = data && data.demand;
   console.log(
     JSON.stringify(
@@ -345,8 +390,17 @@ async function cmdAuto(flags) {
   const raw = loadRaw();
   const profile = raw.profiles[cfg.name];
   const auto = { ...(profile.auto_analysis || {}) };
+  const impl = { ...(profile.auto_implementation || {}) };
 
-  if (flags.on || flags.off || flags.command || flags.workspace || flags.timeout) {
+  const implTouched =
+    flags.implementation ||
+    flags['impl-command'] ||
+    flags['impl-workspace'] ||
+    flags['impl-timeout'] ||
+    flags['impl-verify'] ||
+    flags['impl-max-attempts'];
+
+  if (flags.on || flags.off || flags.command || flags.workspace || flags.timeout || implTouched) {
     if (flags.on) auto.enabled = true;
     if (flags.off) auto.enabled = false;
     if (flags.command) auto.command = String(flags.command);
@@ -356,12 +410,39 @@ async function cmdAuto(flags) {
       const fallback = detectAgents()[0];
       if (fallback) auto.command = recommendedCommand(fallback);
     }
+
+    const implFlag = typeof flags.implementation === 'string' ? flags.implementation : '';
+    if (implFlag === 'on') impl.enabled = true;
+    if (implFlag === 'off') impl.enabled = false;
+    if (flags['impl-command']) impl.command = String(flags['impl-command']);
+    if (flags['impl-workspace']) impl.workspace = path.resolve(String(flags['impl-workspace']));
+    if (flags['impl-timeout']) impl.timeout_minutes = Number(flags['impl-timeout']);
+    if (flags['impl-max-attempts']) impl.max_attempts = Number(flags['impl-max-attempts']);
+    if (flags['impl-verify']) {
+      impl.verify_commands = String(flags['impl-verify'])
+        .split(';;')
+        .map((item) => item.trim())
+        .filter(Boolean);
+    }
+    if (impl.enabled && !impl.command) {
+      const fallback = detectAgents()[0];
+      if (fallback) impl.command = recommendedImplementCommand(fallback);
+    }
+
     profile.auto_analysis = auto;
+    profile.auto_implementation = impl;
     saveRaw(raw);
     console.log(`[${cfg.name}] 自动分析：${auto.enabled ? '已开启' : '已关闭'}`);
     if (auto.command) console.log(`  命令：${auto.command}`);
     if (auto.workspace) console.log(`  工作目录：${auto.workspace}`);
     console.log(`  超时：${auto.timeout_minutes || 20} 分钟`);
+    console.log(`[${cfg.name}] 自动实施：${impl.enabled ? '已开启' : '已关闭'}`);
+    if (impl.command) console.log(`  命令：${impl.command}`);
+    console.log(`  工作目录：${impl.workspace || '（未配置，自动实施不会启动）'}`);
+    console.log(`  超时：${impl.timeout_minutes || 60} 分钟｜重试上限：${impl.max_attempts || 2} 次`);
+    if (impl.verify_commands && impl.verify_commands.length) {
+      console.log(`  验证命令：${impl.verify_commands.join(' ;; ')}`);
+    }
     return;
   }
 
@@ -389,6 +470,14 @@ async function cmdAuto(flags) {
     command: auto.command || '',
     workspace: auto.workspace || '',
     timeout_minutes: auto.timeout_minutes || 20,
+    implementation: {
+      enabled: Boolean(impl.enabled),
+      command: impl.command || '',
+      workspace: impl.workspace || '',
+      timeout_minutes: impl.timeout_minutes || 60,
+      max_attempts: impl.max_attempts || 2,
+      verify_commands: impl.verify_commands || []
+    },
     detected: detectAgents()
   };
   if (flags.json) {
@@ -398,6 +487,13 @@ async function cmdAuto(flags) {
   console.log(`[${status.profile}] 自动分析：${status.enabled ? '已开启' : '未开启'}`);
   console.log(`  命令：${status.command || '（未配置）'}`);
   console.log(`  工作目录：${status.workspace || '（未配置，使用当前目录）'}`);
+  console.log(
+    `[${status.profile}] 自动实施：${status.implementation.enabled ? '已开启' : '未开启'}${
+      status.implementation.enabled && !status.implementation.workspace ? '（缺少工作目录，不会启动）' : ''
+    }`
+  );
+  console.log(`  命令：${status.implementation.command || '（未配置）'}`);
+  console.log(`  工作目录：${status.implementation.workspace || '（未配置）'}`);
   if (status.detected.length) console.log(`  可用 CLI：${status.detected.join(', ')}`);
 }
 
@@ -453,6 +549,13 @@ function cmdStatus(flags) {
   console.log(`  心跳：${state.heartbeat_at || '-'}`);
   console.log(`  队列：${items.filter((item) => !item.acked).length} 待处理 / ${items.length} 总计`);
   console.log(`  自动分析：${cfg.auto_analysis && cfg.auto_analysis.enabled ? '已开启' : '未开启'}`);
+  console.log(
+    `  自动实施：${cfg.auto_implementation && cfg.auto_implementation.enabled ? '已开启' : '未开启'}${
+      cfg.auto_implementation && cfg.auto_implementation.workspace
+        ? `（${cfg.auto_implementation.workspace}）`
+        : ''
+    }`
+  );
   console.log(`  收件箱：${cfg.inbox_dir}`);
   if (state.stats) console.log(`  统计：${JSON.stringify(state.stats)}`);
 }
@@ -762,8 +865,14 @@ async function main(argv) {
       case 'auto':
         await cmdAuto(flags);
         break;
+      case 'implement':
+        await cmdImplement(flags);
+        break;
       case 'approve':
-        await cmdApprove(flags);
+        await cmdHumanDecision('approve', flags);
+        break;
+      case 'reject':
+        await cmdHumanDecision('reject', flags);
         break;
       case 'status':
         cmdStatus(flags);

@@ -17,6 +17,16 @@ const AUTO_DEFAULTS = {
   timeout_minutes: 20
 };
 
+// 自动实施：默认关闭，需人工开启；开启后会真实修改 workspace 内的代码
+const AUTO_IMPL_DEFAULTS = {
+  enabled: false,
+  command: '',
+  workspace: '',
+  timeout_minutes: 60,
+  max_attempts: 2,
+  verify_commands: []
+};
+
 const SHARED_DEFAULTS = {
   default_profile: '',
   poll: { wait_seconds: 20, idle_backoff_ms: 1000, max_backoff_ms: 60000 },
@@ -65,7 +75,8 @@ function newProfile(name, seed = {}) {
     project_uuid: seed.project_uuid || '',
     inbox_dir: seed.inbox_dir || path.join(INBOX_ROOT, name),
     dispatch: deepMerge({ command: '', open_editor: '' }, seed.dispatch || {}),
-    auto_analysis: deepMerge(AUTO_DEFAULTS, seed.auto_analysis || {})
+    auto_analysis: deepMerge(AUTO_DEFAULTS, seed.auto_analysis || {}),
+    auto_implementation: deepMerge(AUTO_IMPL_DEFAULTS, seed.auto_implementation || {})
   };
 }
 
@@ -148,7 +159,8 @@ function loadConfig({ profile, workspace } = {}) {
       sync_interval_ms: raw.sync_interval_ms,
       stages: raw.stages,
       inbox_root: raw.inbox_root,
-      auto_analysis: AUTO_DEFAULTS
+      auto_analysis: AUTO_DEFAULTS,
+      auto_implementation: AUTO_IMPL_DEFAULTS
     },
     found
   );

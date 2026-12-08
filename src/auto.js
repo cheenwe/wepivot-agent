@@ -9,16 +9,16 @@ const { spawn } = require('child_process');
 const { ensureDir } = require('./config');
 const { loadCachedRules } = require('./rules');
 
-function promptPath(cfg, demandId) {
+function promptPath(cfg, demandId, prefix = '') {
   const dir = path.join(cfg.home_dir || '.', 'auto');
   ensureDir(dir);
-  return path.join(dir, `${cfg.name}-${demandId}.md`);
+  return path.join(dir, `${prefix}${cfg.name}-${demandId}.md`);
 }
 
-function logPath(cfg, demandId) {
+function logPath(cfg, demandId, prefix = 'auto') {
   const dir = path.join(cfg.home_dir || '.', 'logs');
   ensureDir(dir);
-  return path.join(dir, `auto-${cfg.name}-${demandId}.log`);
+  return path.join(dir, `${prefix}-${cfg.name}-${demandId}.log`);
 }
 
 function buildPrompt(cfg, demand, cardFile) {
@@ -105,10 +105,10 @@ function parseAgentOutput(text) {
   };
 }
 
-function runAgent(cfg, promptFile, demandId) {
-  const auto = cfg.auto_analysis || {};
+function runAgent(cfg, promptFile, demandId, opts = {}) {
+  const auto = opts.auto || cfg.auto_analysis || {};
   const command = String(auto.command || '').replace(/\{prompt\}/g, promptFile);
-  const logFile = logPath(cfg, demandId);
+  const logFile = logPath(cfg, demandId, opts.log_prefix || 'auto');
   const fd = fs.openSync(logFile, 'w');
 
   return new Promise((resolve) => {
@@ -288,4 +288,4 @@ async function analyzeDemand(api, cfg, state, demand, { cardFile, log = () => {}
   }
 }
 
-module.exports = { analyzeDemand, buildPrompt, parseAgentOutput, promptPath, logPath };
+module.exports = { analyzeDemand, buildPrompt, parseAgentOutput, promptPath, logPath, runAgent };

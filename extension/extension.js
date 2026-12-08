@@ -657,9 +657,12 @@ function renderDetail(profile, demand, card, ctx = {}) {
   .muted { color: var(--vscode-descriptionForeground); }
   button.link { background: none; border: 1px solid var(--vscode-button-border, transparent); color: var(--vscode-textLink-foreground); cursor: pointer; padding: 1px 6px; border-radius: 4px; }
   button.link:hover { text-decoration: underline; }
-  .toolbar { display: flex; gap: 8px; margin: 12px 0 4px; }
+  .toolbar { display: flex; gap: 8px; margin: 12px 0 4px; flex-wrap: wrap; }
   button.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 4px 12px; border-radius: 4px; cursor: pointer; }
   button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: none; padding: 4px 12px; border-radius: 4px; cursor: pointer; }
+  button.danger { background: var(--vscode-inputValidation-errorBackground, #5a1d1d); color: var(--vscode-errorForeground, #f48771); border: 1px solid var(--vscode-inputValidation-errorBorder, #be1100); padding: 4px 12px; border-radius: 4px; cursor: pointer; }
+  .review-box textarea { width: 100%; box-sizing: border-box; font-family: var(--vscode-font-family); font-size: 12px; padding: 8px; border-radius: 4px; border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); background: var(--vscode-input-background); color: var(--vscode-input-foreground); resize: vertical; }
+  .rejected-banner { margin: 10px 0; padding: 8px 12px; border-left: 3px solid var(--vscode-inputValidation-warningBorder, #cca700); background: var(--vscode-inputValidation-warningBackground, rgba(204, 167, 0, 0.1)); font-size: 12px; }
   ul { margin: 6px 0; padding-left: 18px; }
   li { margin: 6px 0; }
   .timeline { list-style: none; padding-left: 0; }
@@ -688,7 +691,12 @@ function renderDetail(profile, demand, card, ctx = {}) {
     }
     ${
       String(demand.ai_stage) === 'awaiting_approval'
-        ? '<button class="primary" data-action="approve">批准（人工确认）</button>'
+        ? '<button class="primary" data-action="approve">批准（人工确认）</button><button class="danger" data-action="reject">驳回重新分析</button>'
+        : ''
+    }
+    ${
+      String(demand.ai_stage) === 'approved'
+        ? '<button class="primary" data-action="implement">开始实施（AI）</button><button class="danger" data-action="reject">撤回并驳回重析</button>'
         : ''
     }
     ${ctx.boardUrl ? '<button class="secondary" data-action="openPlatform">在平台打开</button>' : ''}
@@ -700,7 +708,19 @@ function renderDetail(profile, demand, card, ctx = {}) {
   }
   ${
     String(demand.ai_stage) === 'awaiting_approval'
-      ? '<div class="hint">批准需你在确认弹窗中点确认；审批密钥只存编辑器安全存储，AI 无法读取，也无法自行调用审批接口。</div>'
+      ? '<div class="hint">请在下方「人工评审」输入评审意见/修改建议，然后点击批准或驳回重析；审批密钥只存编辑器安全存储，AI 无法读取或代操作。</div>'
+      : ''
+  }
+  ${
+    String(demand.ai_stage) === 'rejected'
+      ? `<div class="rejected-banner"><b>已驳回，等待 AI 重新分析</b>${
+          demand.ai_approval_note ? `<div style="margin-top:4px;white-space:pre-wrap;">修改意见：${esc(demand.ai_approval_note)}</div>` : ''
+        }</div>`
+      : ''
+  }
+  ${
+    String(demand.ai_stage) === 'approved'
+      ? '<div class="hint">开始实施会认领需求，并按已批准改造清单在项目目录中真实修改代码、跑语法检查与测试，通过后才回传平台。</div>'
       : ''
   }
 
@@ -730,6 +750,25 @@ function renderDetail(profile, demand, card, ctx = {}) {
       : ''
   )}
   ${section('拟改造清单', changesHtml)}
+  ${
+    ['awaiting_approval', 'approved'].includes(String(demand.ai_stage))
+      ? `<section class="review-box"><h2>人工评审（提出意见 / 批准 / 驳回重析）</h2>
+          <textarea id="reviewNote" rows="3" placeholder="输入评审意见、修改建议或驳回原因（批准或驳回均会传给 Agent）…">${esc(
+            demand.ai_approval_note || ''
+          )}</textarea>
+          <div class="toolbar">
+            ${
+              String(demand.ai_stage) === 'awaiting_approval'
+                ? '<button class="primary" data-action="approve">批准并交实施</button>'
+                : ''
+            }
+            <button class="danger" data-action="reject">${
+              String(demand.ai_stage) === 'approved' ? '撤回并驳回重析' : '提出意见并驳回重析'
+            }</button>
+          </div>
+        </section>`
+      : ''
+  }
   ${section(
     '人工审批意见',
     demand.ai_approval_note
@@ -756,7 +795,11 @@ function renderDetail(profile, demand, card, ctx = {}) {
       else if (action === 'refresh') vscode.postMessage({ type: 'refresh' });
       else if (action === 'analyze') vscode.postMessage({ type: 'analyze' });
       else if (action === 'openPlatform') vscode.postMessage({ type: 'openPlatform' });
-      else if (action === 'approve') vscode.postMessage({ type: 'approve' });
+      else if (action === 'approve' || action === 'reject') {
+        const noteEl = document.getElementById('reviewNote');
+        vscode.postMessage({ type: action, note: noteEl ? noteEl.value : '' });
+      }
+      else if (action === 'implement') vscode.postMessage({ type: 'implement' });
     });
   </script>
 </body></html>`;
@@ -814,18 +857,19 @@ async function showDetail(arg) {
         await vscode.window.showTextDocument(doc, { preview: false });
         return;
       }
-      if (msg.type === 'approve') {
+      if (msg.type === 'approve' || msg.type === 'reject') {
+        const isReject = msg.type === 'reject';
         const profile = detailState.profile;
         const demandId = detailState.id;
         const token = await getApproverToken(profile);
         if (!token) {
           const pick = await vscode.window.showWarningMessage(
-            '未配置人工审批密钥（approver 角色），AI 密钥无权审批',
+            `未配置人工审批密钥（approver 角色），AI 密钥无权${isReject ? '驳回或' : ''}审批`,
             '去设置',
-            '在平台批准'
+            '在平台处理'
           );
           if (pick === '去设置') await vscode.commands.executeCommand('wepivot.setApproverToken');
-          if (pick === '在平台批准') {
+          if (pick === '在平台处理') {
             const res = await runJson(['status', '--json', '--profile', profile]);
             const data = res.data || {};
             if (data.domain && data.project_uuid) {
@@ -838,20 +882,106 @@ async function showDetail(arg) {
           }
           return;
         }
-        const answer = await vscode.window.showWarningMessage(
-          `确认批准 #${demandId}「${detailState.title || ''}」并交 Agent 实施？`,
-          { modal: true },
-          '确认批准'
-        );
-        if (answer !== '确认批准') return;
-        const out = await run(['approve', '--id', String(demandId), '--profile', profile], {
-          env: { WEPIVOT_APPROVER_TOKEN: token }
-        });
-        if (out.ok) {
-          vscode.window.showInformationMessage(`#${demandId} 已批准，进入待实施队列`);
-        } else {
-          vscode.window.showErrorMessage(`批准失败：${out.stderr || out.stdout}`);
+
+        let note = String(msg.note || '').trim();
+        if (isReject && !note) {
+          const input = await vscode.window.showInputBox({
+            title: `驳回 #${demandId} 重新分析`,
+            prompt: '请填写需要 AI 调整或补充的修改意见（将自动回传给需求分析 Agent）',
+            placeHolder: '例如：请补充权限校验逻辑、拆分子任务并重新评估工时',
+            ignoreFocusOut: true
+          });
+          if (input === undefined) return;
+          note = input.trim();
         }
+
+        const confirmTitle = isReject
+          ? `确认驳回 #${demandId}「${detailState.title || ''}」并要求 Agent 重新分析？${
+              note ? `\n修改意见：${note}` : ''
+            }`
+          : `确认批准 #${demandId}「${detailState.title || ''}」并交 Agent 实施？${
+              note ? `\n评审意见：${note}` : ''
+            }`;
+        const btnLabel = isReject ? '确认驳回重析' : '确认批准';
+        const answer = await vscode.window.showWarningMessage(confirmTitle, { modal: true }, btnLabel);
+        if (answer !== btnLabel) return;
+
+        const args = [isReject ? 'reject' : 'approve', '--id', String(demandId), '--profile', profile];
+        if (note) args.push('--note', note);
+        const out = await run(args, { env: { WEPIVOT_APPROVER_TOKEN: token } });
+        if (out.ok) {
+          vscode.window.showInformationMessage(
+            isReject
+              ? `#${demandId} 已驳回，等待 Agent 按修改意见重新分析`
+              : `#${demandId} 已批准，进入待实施队列`
+          );
+        } else {
+          vscode.window.showErrorMessage(`${isReject ? '驳回' : '批准'}失败：${out.stderr || out.stdout}`);
+        }
+        if (tasksProviderRef) tasksProviderRef.refresh();
+        await showDetail({ profile, id: demandId });
+        return;
+      }
+      if (msg.type === 'implement') {
+        const profile = detailState.profile;
+        const demandId = detailState.id;
+        const statusRes = await runJson(['auto', '--json', '--profile', profile]);
+        const impl = (statusRes.data && statusRes.data.implementation) || {};
+        if (!impl.command || !impl.workspace) {
+          const pick = await vscode.window.showWarningMessage(
+            '尚未配置实施命令或项目目录，无法自动实施',
+            '查看配置命令',
+            '在平台处理'
+          );
+          if (pick === '查看配置命令') {
+            vscode.window.showInformationMessage(
+              "wepivot auto --implementation on --impl-workspace <项目目录> --impl-command '<实施命令>'"
+            );
+          }
+          return;
+        }
+        const answer = await vscode.window.showWarningMessage(
+          `确认让本地 Agent 在 ${impl.workspace} 中真实修改代码以实施 #${demandId}「${
+            detailState.title || ''
+          }」？`,
+          { modal: true },
+          '确认实施'
+        );
+        if (answer !== '确认实施') return;
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: `正在实施 #${demandId}（认领 → 改代码 → 测试 → 回传）`,
+            cancellable: false
+          },
+          async () => {
+            const out = await run(['implement', '--id', String(demandId), '--profile', profile]);
+            let result = null;
+            try {
+              result = JSON.parse((out.stdout || '').slice((out.stdout || '').indexOf('{')));
+            } catch (_err) {
+              result = null;
+            }
+            if (result && result.ok) {
+              vscode.window.showInformationMessage(`#${demandId} 实施已完成并回传平台，等待测试验证`);
+            } else if (result && result.reason === 'conflict') {
+              vscode.window.showWarningMessage('该需求已被其他 Agent 认领实施，已跳过');
+            } else if (result && result.reason === 'invalid_analysis') {
+              vscode.window.showErrorMessage(
+                '批准的分析缺少有效改造点，无法自动实施；请先在平台退回并重新分析'
+              );
+            } else if (result && result.reason === 'not_approved') {
+              vscode.window.showWarningMessage('该需求当前不是「已批准·待实施」状态');
+            } else {
+              const detail =
+                (result && (result.reason || result.error || (result.problems || []).join('；'))) ||
+                out.stderr ||
+                out.stdout ||
+                '未知原因';
+              vscode.window.showErrorMessage(`实施未完成：${detail}`);
+            }
+          }
+        );
         if (tasksProviderRef) tasksProviderRef.refresh();
         await showDetail({ profile, id: demandId });
         return;
