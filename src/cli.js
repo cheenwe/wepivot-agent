@@ -66,6 +66,7 @@ function help() {
 运行：
   wepivot auto [--on|--off] [--command "<cmd>"] [--workspace <dir>] [--detect]
   wepivot auto --id <id>                      对单条需求执行一次自动分析
+  wepivot approve --id <id> [--note "批准意见"] 人工确认批准（需 WEPIVOT_APPROVER_TOKEN）
   wepivot rules [--refresh] [--json] [--profile <name>]
                                              拉取/查看平台下发的 Agent 规则（连接后第一步）
   wepivot status [--profile <name>] [--json]
@@ -302,6 +303,27 @@ function recommendedCommand(bin) {
   if (bin === 'claude') return 'claude -p "$(cat {prompt})"';
   if (bin === 'codex') return 'codex exec "$(cat {prompt})"';
   return '';
+}
+
+async function cmdApprove(flags) {
+  const cfg = requireConfig(loadCfg(flags));
+  const token = String(process.env.WEPIVOT_APPROVER_TOKEN || '').trim();
+  if (!token) {
+    throw new Error('缺少人工审批密钥：请设置 WEPIVOT_APPROVER_TOKEN（approver 角色 Token）');
+  }
+  if (!flags.id) throw new Error('缺少 --id');
+  const api = new WepivotApi({ ...cfg, token });
+  const data = await api.humanApprove(flags.id, {
+    approval_note: flags.note ? String(flags.note) : undefined
+  });
+  const demand = data && data.demand;
+  console.log(
+    JSON.stringify(
+      { ok: true, demand: demand ? { id: demand.id, code: demand.code, ai_stage: demand.ai_stage } : null },
+      null,
+      2
+    )
+  );
 }
 
 async function cmdAuto(flags) {
@@ -739,6 +761,9 @@ async function main(argv) {
         break;
       case 'auto':
         await cmdAuto(flags);
+        break;
+      case 'approve':
+        await cmdApprove(flags);
         break;
       case 'status':
         cmdStatus(flags);

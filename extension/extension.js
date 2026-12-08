@@ -32,12 +32,16 @@ function workspaceRoot() {
   return folders && folders.length ? folders[0].uri.fsPath : '';
 }
 
-function run(args, { cwd } = {}) {
+function run(args, { cwd, env } = {}) {
   return new Promise((resolve) => {
     execFile(
       process.execPath,
       [binPath(), ...args],
-      { cwd: cwd || workspaceRoot() || coreDir(), maxBuffer: 10 * 1024 * 1024 },
+      {
+        cwd: cwd || workspaceRoot() || coreDir(),
+        maxBuffer: 10 * 1024 * 1024,
+        env: { ...process.env, ...(env || {}) }
+      },
       (err, stdout, stderr) => resolve({ ok: !err, stdout: stdout || '', stderr: stderr || '' })
     );
   });
@@ -684,7 +688,7 @@ function renderDetail(profile, demand, card, ctx = {}) {
     }
     ${
       String(demand.ai_stage) === 'awaiting_approval'
-        ? '<button class="primary" data-action="openPlatform">在平台批准</button>'
+        ? '<button class="primary" data-action="approve">批准（人工确认）</button>'
         : ''
     }
     ${ctx.boardUrl ? '<button class="secondary" data-action="openPlatform">在平台打开</button>' : ''}
@@ -696,7 +700,7 @@ function renderDetail(profile, demand, card, ctx = {}) {
   }
   ${
     String(demand.ai_stage) === 'awaiting_approval'
-      ? '<div class="hint">审批需在平台看板完成（人工批准红线，Agent 接口无权代批），点击后直达该需求的审批弹窗。</div>'
+      ? '<div class="hint">批准需你在确认弹窗中点确认；审批密钥只存编辑器安全存储，AI 无法读取，也无法自行调用审批接口。</div>'
       : ''
   }
 
@@ -752,6 +756,7 @@ function renderDetail(profile, demand, card, ctx = {}) {
       else if (action === 'refresh') vscode.postMessage({ type: 'refresh' });
       else if (action === 'analyze') vscode.postMessage({ type: 'analyze' });
       else if (action === 'openPlatform') vscode.postMessage({ type: 'openPlatform' });
+      else if (action === 'approve') vscode.postMessage({ type: 'approve' });
     });
   </script>
 </body></html>`;
@@ -782,7 +787,7 @@ async function showDetail(arg) {
     (q) => String(q.id) === String(id)
   );
   const card = (item && item.card) || (arg && arg.card) || '';
-  detailState = { profile, id: demand.id, card };
+  detailState = { profile, id: demand.id, card, title: demand.title || '' };
 
   if (!detailPanel) {
     detailPanel = vscode.window.createWebviewPanel(
@@ -807,6 +812,48 @@ async function showDetail(arg) {
         }
         const doc = await vscode.workspace.openTextDocument(detailState.card);
         await vscode.window.showTextDocument(doc, { preview: false });
+        return;
+      }
+      if (msg.type === 'approve') {
+        const profile = detailState.profile;
+        const demandId = detailState.id;
+        const token = await getApproverToken(profile);
+        if (!token) {
+          const pick = await vscode.window.showWarningMessage(
+            '未配置人工审批密钥（approver 角色），AI 密钥无权审批',
+            '去设置',
+            '在平台批准'
+          );
+          if (pick === '去设置') await vscode.commands.executeCommand('wepivot.setApproverToken');
+          if (pick === '在平台批准') {
+            const res = await runJson(['status', '--json', '--profile', profile]);
+            const data = res.data || {};
+            if (data.domain && data.project_uuid) {
+              await vscode.env.openExternal(
+                vscode.Uri.parse(
+                  `${String(data.domain).replace(/\/$/, '')}/projects/${data.project_uuid}/board?feedback=${demandId}`
+                )
+              );
+            }
+          }
+          return;
+        }
+        const answer = await vscode.window.showWarningMessage(
+          `确认批准 #${demandId}「${detailState.title || ''}」并交 Agent 实施？`,
+          { modal: true },
+          '确认批准'
+        );
+        if (answer !== '确认批准') return;
+        const out = await run(['approve', '--id', String(demandId), '--profile', profile], {
+          env: { WEPIVOT_APPROVER_TOKEN: token }
+        });
+        if (out.ok) {
+          vscode.window.showInformationMessage(`#${demandId} 已批准，进入待实施队列`);
+        } else {
+          vscode.window.showErrorMessage(`批准失败：${out.stderr || out.stdout}`);
+        }
+        if (tasksProviderRef) tasksProviderRef.refresh();
+        await showDetail({ profile, id: demandId });
         return;
       }
       if (msg.type === 'openPlatform') {
@@ -911,6 +958,24 @@ function activate(context) {
 
   register('wepivot.setup', commandSetup);
   register('wepivot.importFromClipboard', commandImportClipboard);
+  register('wepivot.setApproverToken', async () => {
+    const profile = resolveProfile();
+    if (!profile) return commandSetup();
+    const current = await getApproverToken(profile);
+    const value = await vscode.window.showInputBox({
+      title: `设置「${profile}」人工审批密钥`,
+      prompt: '在平台「AI Agent Token」页面新建角色为「仅人工审批」的 Token 后粘贴到这里',
+      placeHolder: 'wpat_...',
+      password: true,
+      ignoreFocusOut: true,
+      value: current ? '' : undefined
+    });
+    if (!value || !value.trim()) return;
+    await extContext.secrets.store(approverKey(profile), value.trim());
+    vscode.window.showInformationMessage(
+      '审批密钥已保存到编辑器安全存储（不写入项目文件，AI 无法读取）'
+    );
+  });
   register('wepivot.toggleAuto', async () => {
     const profile = resolveProfile();
     if (!profile) return commandSetup();
