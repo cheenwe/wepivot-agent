@@ -22,10 +22,11 @@ const {
 const { WepivotApi } = require('./api');
 const { loadState, saveState, readPid, isRunning, stopProfile } = require('./state');
 const { syncOnce } = require('./sync');
-const { dispatchDemand } = require('./tasks');
+const { dispatchDemand, AI_STAGE_LABELS } = require('./tasks');
 const { runDaemons } = require('./daemon');
 const { analyzeDemand } = require('./auto');
 const { implementDemand } = require('./implement');
+const { readAlerts, alertsFile } = require('./alerts');
 
 const BIN = path.resolve(__dirname, '..', 'bin', 'wepivot.js');
 const TEMPLATE_RULES = path.resolve(__dirname, '..', 'templates', 'agent-rules.md');
@@ -497,6 +498,25 @@ async function cmdAuto(flags) {
   if (status.detected.length) console.log(`  可用 CLI：${status.detected.join(', ')}`);
 }
 
+function cmdAlerts(flags) {
+  const cfg = loadCfg(flags);
+  const list = readAlerts(cfg.name, { limit: Number(flags.limit) || 20 });
+  if (flags.json) {
+    console.log(JSON.stringify(list, null, 2));
+    return;
+  }
+  if (!list.length) {
+    console.log(`暂无提醒（${alertsFile(cfg.name)}）`);
+    return;
+  }
+  for (const item of list) {
+    const tag = item.level === 'error' ? '✖' : item.level === 'warning' ? '!' : '·';
+    const at = String(item.at || '').slice(5, 16).replace('T', ' ');
+    console.log(`${tag} ${at}  ${item.title}${item.demand_id ? ` (#${item.demand_id})` : ''}`);
+    if (item.message) console.log(`      ${item.message}`);
+  }
+}
+
 function cmdStatus(flags) {
   if (flags.all || flags.json) {
     const profiles = listProfiles();
@@ -597,7 +617,12 @@ function cmdQueue(flags) {
   const state = loadState(cfg.name);
   const items = Object.values(state.queue || {})
     .filter((item) => flags.all || !item.acked)
-    .sort((a, b) => String(a.dispatched_at).localeCompare(String(b.dispatched_at)));
+    .sort((a, b) => String(a.dispatched_at).localeCompare(String(b.dispatched_at)))
+    .map((item) => ({
+      ...item,
+      ai_stage_label:
+        item.ai_stage_label || AI_STAGE_LABELS[item.ai_stage] || item.ai_stage || ''
+    }));
 
   if (flags.json) {
     console.log(JSON.stringify({ profile: cfg.name, items }, null, 2));
@@ -608,7 +633,9 @@ function cmdQueue(flags) {
     return;
   }
   for (const item of items) {
-    console.log(`${item.acked ? '✓' : '•'} #${item.id} ${item.code || ''} [${item.stage}] ${item.title || ''} → ${item.card}`);
+    console.log(
+      `${item.acked ? '✓' : '•'} #${item.id} ${item.code || ''} [${item.ai_stage_label || item.stage}] ${item.title || ''} → ${item.card}`
+    );
   }
 }
 
@@ -640,7 +667,7 @@ async function cmdDownload(flags) {  const cfg = requireConfig(loadCfg(flags));
   const att = ((demand && demand.attachments) || []).find(
     (item) => String(item.id) === String(flags['attachment-id'])
   );
-  const name = (att && (att.file_name || att.name)) || `attachment-${flags['attachment-id']}`;
+  const name = (att && (att.file_name || att.filename || att.name)) || `attachment-${flags['attachment-id']}`;
   const dir = flags.out || path.join(cfg.inbox_dir, 'attachments', String(flags.id));
   ensureDir(dir);
   const file = path.join(dir, path.basename(name));
@@ -867,6 +894,9 @@ async function main(argv) {
         break;
       case 'implement':
         await cmdImplement(flags);
+        break;
+      case 'alerts':
+        cmdAlerts(flags);
         break;
       case 'approve':
         await cmdHumanDecision('approve', flags);

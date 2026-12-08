@@ -19,6 +19,7 @@
 | 只配域名 + Token 即可用 | 复制平台凭证文本 → 一键导入（剪贴板自动解析），配置存 `~/.wepivot/config.json`（600） |
 | 支持 Trae / Cursor / WorkBuddy 等 | 标准 MCP（stdio）服务 + 编辑器扩展，按窗口绑定不同项目 / Token |
 | 进入分析队列后自动分析 | 可开启 `auto_analysis`：daemon 自动认领 → 调用本地 Agent CLI（只读）→ 解析报告 → 提交送审 |
+| 批准后自动实施 | 可开启 `auto_implementation`（默认关）：daemon 自动认领 → 按批准清单改代码 → 跑测试门禁 → 回传平台 |
 | 项目放在 ~/workspace/ai | 本项目即 `~/workspace/ai/wepivot-agent` |
 
 ## 架构
@@ -155,6 +156,69 @@ wepivot auto --status --json
 > 存量连接开启自动分析后需重启后台监控（`wepivot daemon --stop && wepivot daemon`，或
 > `wepivot service install` 重载）才生效；编辑器扩展里的「切换自动分析」会自动重启监控。
 
+## 自动实施（可选，默认关闭）
+
+需求被人工批准（`approved`）后，daemon 可以自动执行「认领 → 按批准清单改代码 → 跑测试 → 回传平台」。
+**默认关闭**，且必须显式指定项目目录，因为它会真实修改代码。
+
+```bash
+# 配置实施（enabled 仍为关，仅写入命令与目录）
+wepivot auto \
+  --impl-command 'cursor-agent -p --force --trust "$(cat {prompt})"' \
+  --impl-workspace ~/workspace/project/<项目目录> \
+  --impl-timeout 60 \
+  --impl-verify 'cd api && bin/rails zeitwerk:check;;cd web && pnpm lint'
+
+# 开启 / 关闭自动实施
+wepivot auto --implementation on
+wepivot auto --implementation off
+
+# 对单条已批准需求立即实施（不需要开启自动实施）
+wepivot implement --id 23
+```
+
+实施门禁（任一不通过就 `release` 释放认领，不写回结果）：
+
+1. **只实施已批准需求**：`ai_stage` 必须是 `approved`（或锁已过期的 `implementing`）；
+2. **拒绝空方案**：分析正文 < 200 字或改造点为 0 时直接 `gave_up`，请人工退回重分析；
+3. **必须有真实改动**：对比运行前后 `git status`，零改动判定失败（兼容 `api/`、`web/` 多仓库）；
+4. **必须自报测试**：Agent 输出的 JSON 里 `tests` 不能为空，且不允许有失败项；
+5. **可加硬门禁**：`--impl-verify` 配置的命令逐条执行，任一非 0 退出即失败；
+6. **客户视图去敏**：`public_note` 命中路径 / 表结构 / 密钥特征时自动替换为默认文案；
+7. **串行执行**：同一连接的实施串行跑，避免多个 Agent 同时改同一个工作目录；
+8. **失败重试**：默认最多 2 次，超过标记 `gave_up` 不再自动重试。
+
+日志：`~/.wepivot/logs/implement-<连接名>-<需求ID>.log`，提示词在 `~/.wepivot/auto/impl-<连接名>-<需求ID>.md`。
+编辑器扩展的需求详情页在「已批准·待实施」状态会显示「开始实施（AI）」按钮，点击后确认才执行。
+
+## 主动提醒（异常与长时间静默）
+
+不用盯着平台：关键节点和异常会主动推给你。
+
+- **编辑器内通知**：扩展每 20 秒增量读取 `~/.wepivot/alerts-<连接名>.jsonl`，弹信息/警告/错误提示，点「查看详情」直接打开需求详情页；侧边栏标题栏的铃铛按钮可回看最近 20 条。
+- **macOS 系统通知**：同时通过 `osascript` 弹系统通知（可在配置里 `notify.desktop=false` 关掉）。
+- **状态栏心跳**：状态栏显示 `WePivot <连接> · 待处理数`；daemon 声称在跑但心跳超过 5 分钟时变黄色警告，并显示「心跳 N 分钟前」，一眼看出是不是卡住/断网。
+
+会触发提醒的场景：
+
+| 场景 | 级别 |
+| --- | --- |
+| 需求分析完成，待批准 | 信息 |
+| 分析多次不合规已放弃（需人工处理） | 警告 |
+| 实施完成，待测试验证 | 信息 |
+| 实施失败（会重试） | 警告 |
+| 实施多次失败已放弃 | 错误 |
+| 轮询连续失败 ≥3 次 | 警告 |
+| Token 401/403 | 错误 |
+| 90 分钟无任何平台事件（仍在正常轮询） | 信息 |
+
+同类提醒默认 10 分钟内只发一次（`notify.min_interval_minutes`）。命令行查看：
+
+```bash
+wepivot alerts            # 最近 20 条提醒
+wepivot alerts --json     # 机器可读
+```
+
 ## 平台规则同步（连接后第一步）
 
 Agent 连上后必须先拉取平台规则，后续分析与实施都以它为准（本地规则文件冲突时以平台规则优先）：
@@ -287,6 +351,11 @@ wepivot profile add --name <连接名> --domain ... --token ... \
 | `wepivot queue [--all] [--json]` | 本地队列 |
 | `wepivot ack --id 21 [--note ...]` | 本地标记已处理 |
 | `wepivot dispatch --id 21` | 手动分发单个需求 |
+| `wepivot auto [--on/--off] [--implementation on\|off]` | 自动分析 / 自动实施开关与命令配置 |
+| `wepivot auto --id 21` | 单条需求立即自动分析 |
+| `wepivot implement --id 23` | 单条已批准需求立即实施 |
+| `wepivot alerts` | 查看最近的主动提醒 |
+| `wepivot approve --id 21` | 人工确认批准（需 `WEPIVOT_APPROVER_TOKEN`） |
 | `wepivot download --id 21 --attachment-id 5` | 下载附件 |
 | `wepivot mcp [--profile x] [--project dir]` | MCP stdio 服务（编辑器调用） |
 | `wepivot install --editor ... [--profile x]` | 写编辑器 MCP 配置 + 规则 |
@@ -316,7 +385,16 @@ wepivot profile add --name <连接名> --domain ... --token ... \
       "token": "wpat_xxx",
       "project_uuid": "<项目uuid>",
       "inbox_dir": "~/workspace/ai/wepivot-agent/inbox/<连接名>",
-      "dispatch": { "command": "", "open_editor": "" }
+      "dispatch": { "command": "", "open_editor": "" },
+      "auto_analysis": { "enabled": false, "command": "", "workspace": "", "timeout_minutes": 20 },
+      "auto_implementation": {
+        "enabled": false,
+        "command": "",
+        "workspace": "",
+        "timeout_minutes": 60,
+        "max_attempts": 2,
+        "verify_commands": []
+      }
     }
   },
   "poll": { "wait_seconds": 20, "idle_backoff_ms": 1000, "max_backoff_ms": 60000 },

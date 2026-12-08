@@ -56,6 +56,13 @@ async function runJson(args, options) {
   }
 }
 
+// 平台看板地址：https://<域名>/app/projects/<project_uuid>/board?feedback=<id>
+function platformBoardUrl(domain, projectUuid, demandId) {
+  const base = String(domain || '').replace(/\/+$/, '');
+  if (!base || !projectUuid) return '';
+  return `${base}/app/projects/${projectUuid}/board?feedback=${demandId}`;
+}
+
 function resolveProfile() {
   const configured = vscode.workspace.getConfiguration('wepivot').get('profile');
   if (configured) return configured;
@@ -194,13 +201,19 @@ async function refreshStatus() {
     return;
   }
   const running = data.daemon_running ? '$(pulse)' : '$(circle-slash)';
-  statusItem.text = `${running} WePivot ${profile} · ${data.queue_pending ?? 0}`;
+  const heartbeatAt = Date.parse(data.heartbeat_at || '') || 0;
+  const heartbeatAgeMin = heartbeatAt ? Math.round((Date.now() - heartbeatAt) / 60000) : -1;
+  // daemon 声称在跑、但心跳已经落后，说明卡住或断网了，要显性提示
+  const stale = data.daemon_running && (heartbeatAgeMin < 0 || heartbeatAgeMin > 5);
+  statusItem.text = `${stale ? '$(warning)' : running} WePivot ${profile} · ${data.queue_pending ?? 0}${
+    stale ? ` · 心跳 ${heartbeatAgeMin < 0 ? '无' : `${heartbeatAgeMin} 分钟前`}` : ''
+  }`;
   statusItem.tooltip = [
     `连接：${profile}${data.label ? `（${data.label}）` : ''}`,
     `项目：${data.project_uuid || '-'}`,
     `daemon：${data.daemon_running ? `运行中 pid=${data.pid}` : '未运行'}`,
     `游标：${data.cursor}  |  待处理：${data.queue_pending ?? 0}`,
-    `心跳：${data.heartbeat_at || '-'}`,
+    `心跳：${data.heartbeat_at || '-'}${stale ? '（已落后，请检查日志）' : ''}`,
     `自动分析：${data.auto_analysis && data.auto_analysis.enabled ? '已开启' : '未开启'}`,
     '点击查看任务队列'
   ].join('\n');
@@ -208,8 +221,92 @@ async function refreshStatus() {
   await updateBadge();
 }
 
-function workspaceFolderName() {
-  const folders = vscode.workspace.workspaceFolders;
+function alertsFileFor(profile) {
+  return path.join(os.homedir(), '.wepivot', `alerts-${profile}.jsonl`);
+}
+
+function revealAlert(item) {
+  const actions = item.demand_id ? ['查看详情'] : [];
+  const text = `${item.title}${item.message ? `：${item.message}` : ''}`;
+  let shown;
+  if (item.level === 'error') shown = vscode.window.showErrorMessage(text, ...actions);
+  else if (item.level === 'warning') shown = vscode.window.showWarningMessage(text, ...actions);
+  else shown = vscode.window.showInformationMessage(text, ...actions);
+  if (actions.length) {
+    shown.then((choice) => {
+      if (choice === '查看详情') {
+        vscode.commands.executeCommand('wepivot.openDetail', {
+          profile: item.profile,
+          id: item.demand_id
+        });
+      }
+    });
+  }
+}
+
+// 守护进程把关键节点写进 alerts-<连接>.jsonl，这里增量读取并弹出编辑器通知
+async function pollAlerts(context) {
+  const profile = resolveProfile();
+  if (!profile) return;
+  const file = alertsFileFor(profile);
+  let raw = '';
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (_err) {
+    return;
+  }
+  const key = `wepivot.alertsOffset.${profile}`;
+  const stored = context.globalState.get(key);
+  if (stored === undefined) {
+    // 首次启用只记录位置，不回放历史提醒
+    await context.globalState.update(key, raw.length);
+    return;
+  }
+  const offset = Number(stored) || 0;
+  if (raw.length <= offset) {
+    if (raw.length < offset) await context.globalState.update(key, raw.length);
+    return;
+  }
+  const chunk = raw.slice(offset);
+  await context.globalState.update(key, raw.length);
+  for (const line of chunk.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const item = JSON.parse(line);
+      item.profile = item.profile || profile;
+      revealAlert(item);
+      tasksProviderRef && tasksProviderRef.refresh();
+    } catch (_err) {
+      /* 跳过损坏行 */
+    }
+  }
+}
+
+async function commandShowAlerts() {
+  const profile = resolveProfile();
+  if (!profile) return commandSetup();
+  const res = await runJson(['alerts', '--json', '--profile', profile]);
+  const items = Array.isArray(res.data) ? res.data : [];
+  if (!items.length) {
+    vscode.window.showInformationMessage(`[${profile}] 暂无提醒记录`);
+    return;
+  }
+  const picks = items.map((item) => ({
+    label: `${item.level === 'error' ? '$(error)' : item.level === 'warning' ? '$(warning)' : '$(info)'} ${item.title}`,
+    description: String(item.at || '').replace('T', ' ').slice(0, 19),
+    detail: item.message || '',
+    item
+  }));
+  const picked = await vscode.window.showQuickPick(picks, { title: '最近提醒' });
+  if (picked && picked.item && picked.item.demand_id) {
+    vscode.commands.executeCommand('wepivot.openDetail', {
+      profile,
+      id: picked.item.demand_id
+    });
+  }
+}
+
+function workspaceFolderName() {  const folders = vscode.workspace.workspaceFolders;
   return folders && folders.length ? path.basename(folders[0].uri.fsPath) : '';
 }
 
@@ -433,6 +530,16 @@ async function commandOpenLog() {
 }
 
 // ===== 侧边栏：任务树 / 连接树 =====
+// 分组与平台看板的 AI 阶段完全对齐，避免插件里一套说法、平台另一套
+const AI_STAGE_GROUPS = [
+  { stage: 'pending_analysis', label: '待分析', icon: 'circle-outline' },
+  { stage: 'analyzing', label: '分析中', icon: 'sync~spin' },
+  { stage: 'awaiting_approval', label: '待批准', icon: 'bell-dot' },
+  { stage: 'approved', label: '已批准·待实施', icon: 'rocket' },
+  { stage: 'implementing', label: '实施中', icon: 'sync~spin' },
+  { stage: 'rejected', label: '已退回', icon: 'error' },
+  { stage: 'completed', label: '已实施', icon: 'pass-filled' }
+];
 const STAGE_LABELS = { analysis: '需求分析', implementation: '批准后实施' };
 let tasksProviderRef = null;
 let tasksViewRef = null;
@@ -442,13 +549,16 @@ async function queueItems(profile) {
   return (res.data && res.data.items) || [];
 }
 
-function stageNode(profile, stage, items) {
-  const node = new vscode.TreeItem(STAGE_LABELS[stage] || stage);
+function stageNode(profile, stage, items, label, icon) {
+  const node = new vscode.TreeItem(label);
   node.description = `${items.length}`;
-  node.collapsibleState = items.length
-    ? vscode.TreeItemCollapsibleState.Expanded
-    : vscode.TreeItemCollapsibleState.None;
-  node.iconPath = new vscode.ThemeIcon(stage === 'implementation' ? 'rocket' : 'checklist');
+  node.collapsibleState =
+    items.length && !['completed', 'rejected'].includes(stage)
+      ? vscode.TreeItemCollapsibleState.Expanded
+      : items.length
+        ? vscode.TreeItemCollapsibleState.Collapsed
+        : vscode.TreeItemCollapsibleState.None;
+  node.iconPath = new vscode.ThemeIcon(icon || 'checklist');
   node.kind = 'stage';
   node.profile = profile;
   node.items = items;
@@ -458,16 +568,27 @@ function stageNode(profile, stage, items) {
 
 function taskNode(profile, item) {
   const node = new vscode.TreeItem(`#${item.id} ${item.code || ''}`.trim());
-  node.description = item.title || '';
+  const statusText = item.ai_stage_label || item.ai_stage || '-';
+  node.description = `${statusText} · ${item.title || ''}`;
   node.tooltip = [
     item.title || '',
-    `阶段：${STAGE_LABELS[item.stage] || item.stage}`,
-    `状态：${item.ai_stage || '-'}`,
+    `状态：${statusText}${item.status_label ? `（需求 ${item.status_label}）` : ''}`,
+    `落盘目录：${STAGE_LABELS[item.stage] || item.stage}`,
     `卡片：${item.card || '-'}`
   ].join('\n');
   node.id = `${profile}:${item.id}`;
   node.contextValue = 'wepivotTask';
-  node.iconPath = new vscode.ThemeIcon(item.acked ? 'pass-filled' : 'circle-filled');
+  node.iconPath = new vscode.ThemeIcon(
+    item.ai_stage === 'completed'
+      ? 'pass-filled'
+      : item.ai_stage === 'implementing'
+        ? 'sync~spin'
+        : item.ai_stage === 'rejected'
+          ? 'error'
+          : item.acked
+            ? 'check'
+            : 'circle-filled'
+  );
   node.demandId = item.id;
   node.profile = profile;
   node.card = item.card;
@@ -515,9 +636,19 @@ class TaskTreeProvider {
 
   async stageChildren(profile) {
     const items = await queueItems(profile);
-    return ['analysis', 'implementation'].map((stage) =>
-      stageNode(profile, stage, items.filter((item) => item.stage === stage))
-    );
+    const used = new Set();
+    const nodes = [];
+    for (const group of AI_STAGE_GROUPS) {
+      const matched = items.filter((item) => String(item.ai_stage || '') === group.stage);
+      if (!matched.length) continue;
+      used.add(group.stage);
+      // 分组名优先用平台返回的状态文案，保证与平台任务列表完全一致
+      const label = matched[0].ai_stage_label || group.label;
+      nodes.push(stageNode(profile, group.stage, matched, label, group.icon));
+    }
+    const rest = items.filter((item) => !used.has(String(item.ai_stage || '')));
+    if (rest.length) nodes.push(stageNode(profile, 'other', rest, '其他', 'question'));
+    return nodes;
   }
 
   getTreeItem(node) {
@@ -819,12 +950,7 @@ async function showDetail(arg) {
 
   const statusRes = await runJson(['status', '--json', '--profile', profile]);
   const statusData = statusRes.data || {};
-  const boardUrl =
-    statusData.domain && statusData.project_uuid
-      ? `${String(statusData.domain).replace(/\/$/, '')}/projects/${statusData.project_uuid}/board?feedback=${
-          demand.id
-        }`
-      : '';
+  const boardUrl = platformBoardUrl(statusData.domain, statusData.project_uuid, demand.id);
   const queueRes = await runJson(['queue', '--json', '--all', '--profile', profile]);
   const item = ((queueRes.data && queueRes.data.items) || []).find(
     (q) => String(q.id) === String(id)
@@ -872,13 +998,8 @@ async function showDetail(arg) {
           if (pick === '在平台处理') {
             const res = await runJson(['status', '--json', '--profile', profile]);
             const data = res.data || {};
-            if (data.domain && data.project_uuid) {
-              await vscode.env.openExternal(
-                vscode.Uri.parse(
-                  `${String(data.domain).replace(/\/$/, '')}/projects/${data.project_uuid}/board?feedback=${demandId}`
-                )
-              );
-            }
+            const url = platformBoardUrl(data.domain, data.project_uuid, demandId);
+            if (url) await vscode.env.openExternal(vscode.Uri.parse(url));
           }
           return;
         }
@@ -989,13 +1110,11 @@ async function showDetail(arg) {
       if (msg.type === 'openPlatform') {
         const res = await runJson(['status', '--json', '--profile', detailState.profile]);
         const data = res.data || {};
-        if (!data.domain || !data.project_uuid) {
+        const url = platformBoardUrl(data.domain, data.project_uuid, detailState.id);
+        if (!url) {
           vscode.window.showWarningMessage('连接未配置 project_uuid，无法拼出平台地址');
           return;
         }
-        const url = `${String(data.domain).replace(/\/$/, '')}/projects/${data.project_uuid}/board?feedback=${
-          detailState.id
-        }`;
         await vscode.env.openExternal(vscode.Uri.parse(url));
         return;
       }
@@ -1133,6 +1252,15 @@ function activate(context) {
     await refreshStatus();
   });
   register('wepivot.openDetail', showDetail);
+  register('wepivot.showAlerts', commandShowAlerts);
+
+  // 每 20 秒增量读取一次提醒，出问题（实施失败、鉴权失效、轮询中断等）能主动弹出来
+  const alertTimer = setInterval(() => {
+    pollAlerts(context).catch(() => {});
+  }, 20000);
+  context.subscriptions.push({ dispose: () => clearInterval(alertTimer) });
+  pollAlerts(context).catch(() => {});
+
   register('wepivot.openTaskCard', async (node) => {
     if (!node || !node.card) {
       vscode.window.showWarningMessage('该任务还没有本地卡片，先执行一次同步');
@@ -1194,8 +1322,10 @@ function activate(context) {
   context.subscriptions.push({ dispose: () => timer && clearInterval(timer) });
 
   setTimeout(() => tasksProvider.refresh(), 600);
+  // 定时刷新任务树与状态栏，保证插件显示与平台任务列表同步
   const treeTimer = setInterval(() => {
     if (tasksProviderRef) tasksProviderRef.refresh();
+    refreshStatus().catch(() => {});
   }, 45000);
   context.subscriptions.push({ dispose: () => clearInterval(treeTimer) });
 

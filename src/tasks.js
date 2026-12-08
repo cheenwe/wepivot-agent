@@ -11,6 +11,17 @@ const STAGE_LABELS = {
   implementation: '批准后实施'
 };
 
+// 与平台看板一致的 AI 阶段文案：平台未返回 ai_stage_label 时本地兜底，避免两处说法不一致
+const AI_STAGE_LABELS = {
+  pending_analysis: '待分析',
+  analyzing: '分析中',
+  awaiting_approval: '待批准',
+  approved: '已批准·待实施',
+  implementing: '实施中',
+  rejected: '已退回',
+  completed: '已实施'
+};
+
 const EDITOR_APPS = {
   trae: 'Trae',
   'trae-cn': 'Trae CN',
@@ -192,13 +203,16 @@ async function dispatchDemand(api, cfg, state, demandId, { force = false, source
     'utf8'
   );
 
+  const stageChanged = !existing || existing.ai_stage !== demand.ai_stage;
   state.queue[String(demand.id)] = {
     id: demand.id,
     code: demand.code || '',
     title: demand.title || '',
     stage: stageKey,
     ai_stage: demand.ai_stage,
+    ai_stage_label: demand.ai_stage_label || AI_STAGE_LABELS[demand.ai_stage] || demand.ai_stage || '',
     status: demand.status,
+    status_label: demand.status_label || '',
     fingerprint,
     card: file,
     payload: payloadFile,
@@ -206,8 +220,9 @@ async function dispatchDemand(api, cfg, state, demandId, { force = false, source
     updated_at: demand.updated_at,
     acked: false,
     source,
-    // 保留自动分析与自动实施的进度，避免重复分发把状态清空
-    auto: existing && existing.auto,
+    // 保留自动分析与自动实施的进度，避免重复分发把状态清空；
+    // AI 阶段变化（如被退回 rejected）时清空分析状态以便重跑，实施状态保留（含重试次数）
+    auto: stageChanged ? undefined : existing && existing.auto,
     impl: existing && existing.impl
   };
   state.stats = state.stats || {};
@@ -233,5 +248,7 @@ module.exports = {
   fingerprintOf,
   renderCard,
   dispatchDemand,
-  queueDir
+  queueDir,
+  STAGE_LABELS,
+  AI_STAGE_LABELS
 };

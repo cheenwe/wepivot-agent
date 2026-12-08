@@ -76,7 +76,9 @@ function newProfile(name, seed = {}) {
     inbox_dir: seed.inbox_dir || path.join(INBOX_ROOT, name),
     dispatch: deepMerge({ command: '', open_editor: '' }, seed.dispatch || {}),
     auto_analysis: deepMerge(AUTO_DEFAULTS, seed.auto_analysis || {}),
-    auto_implementation: deepMerge(AUTO_IMPL_DEFAULTS, seed.auto_implementation || {})
+    auto_implementation: deepMerge(AUTO_IMPL_DEFAULTS, seed.auto_implementation || {}),
+    // 主动提醒：macOS 系统通知 + 编辑器内通知，同类提醒默认 10 分钟内只发一次
+    notify: deepMerge({ desktop: true, min_interval_minutes: 10 }, seed.notify || {})
   };
 }
 
@@ -160,7 +162,8 @@ function loadConfig({ profile, workspace } = {}) {
       stages: raw.stages,
       inbox_root: raw.inbox_root,
       auto_analysis: AUTO_DEFAULTS,
-      auto_implementation: AUTO_IMPL_DEFAULTS
+      auto_implementation: AUTO_IMPL_DEFAULTS,
+      notify: { desktop: true, min_interval_minutes: 10 }
     },
     found
   );

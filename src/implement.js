@@ -6,12 +6,12 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { loadCachedRules } = require('./rules');
-const { runAgent, promptPath } = require('./auto');
+const { runAgent, promptPath, downloadDemandAssets, renderAssets } = require('./auto');
 
 const PUBLIC_FALLBACK = '本地开发与自测已完成，进入测试验证环节。';
 const MAX_TEST_DETAIL = 300;
 
-function buildImplementationPrompt(cfg, demand, cardFile) {
+function buildImplementationPrompt(cfg, demand, cardFile, assets = []) {
   const rules = loadCachedRules(cfg.name);
   const rulesText = (rules && rules.instructions) || '（平台规则未缓存，按任务卡片要求执行）';
   const changes = Array.isArray(demand.ai_proposed_changes) && demand.ai_proposed_changes.length
@@ -31,14 +31,18 @@ function buildImplementationPrompt(cfg, demand, cardFile) {
 ## 硬性约束
 - 必须在当前工作目录真实修改代码文件；只输出方案或示例代码视为未完成。
 - 严格按下方「已批准的改造清单」逐条落实，确因技术原因无法执行时在实施说明里写明原因，不得静默跳过。
-- 禁止向用户提问、禁止请求确认、禁止输出"请确认/需要您/无法执行"之类的话。
-- 禁止调用任何平台接口或 MCP（认领、工时、回传全部由外部运行器负责）。
+- 禁止向用户提问、禁止请求确认、禁止输出"请确认/需要您/无法执行/本回合禁止"之类的话。
+- 允许并必须使用本地工具：读文件、搜索代码、打开下面的本地截图与附件、执行构建/测试命令。
+- 禁止调用平台开放接口与 wepivot_* MCP 工具（认领、工时、回传全部由外部运行器负责）。
 - 禁止 git commit / git push / 切换分支 / 打 tag / 发版，禁止改动 CI 与部署密钥。
 - 禁止修改数据库结构，除非批准清单明确要求迁移；不得写占位实现、mock 通过或注释掉校验。
 - 必须真实执行语法检查、单元测试或构建，并把真实命令与输出写进 tests；禁止虚构通过。
 
 ## 平台规则（最高优先级）
 ${rulesText}
+
+## 截图与附件（已下载到本地，核对展示口径时逐张打开）
+${renderAssets(assets)}
 
 ## 需求
 - 编号：${demand.code || `#${demand.id}`}
@@ -77,9 +81,9 @@ ${card}
 `;
 }
 
-function writeImplementationPrompt(cfg, demand, cardFile) {
+function writeImplementationPrompt(cfg, demand, cardFile, assets = []) {
   const file = promptPath(cfg, demand.id, 'impl-');
-  fs.writeFileSync(file, buildImplementationPrompt(cfg, demand, cardFile), 'utf8');
+  fs.writeFileSync(file, buildImplementationPrompt(cfg, demand, cardFile, assets), 'utf8');
   return file;
 }
 
@@ -133,8 +137,8 @@ function safePublicNote(note) {
 
 /** 工作目录内 git 改动文件（非 git 仓库返回 null，跳过该门禁；兼容 api/ web/ 多仓库） */
 function repoRoots(workspace) {
-  if (fs.existsSync(path.join(workspace, '.git'))) return [workspace];
   const roots = [];
+  if (fs.existsSync(path.join(workspace, '.git'))) roots.push({ dir: workspace, prefix: '' });
   try {
     for (const entry of fs.readdirSync(workspace, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue;
@@ -143,7 +147,7 @@ function repoRoots(workspace) {
       }
     }
   } catch (_err) {
-    return [];
+    return roots;
   }
   return roots;
 }
@@ -153,11 +157,9 @@ function gitChangedFiles(workspace) {
   if (!roots.length) return null;
   const files = [];
   for (const root of roots) {
-    const dir = typeof root === 'string' ? root : root.dir;
-    const prefix = typeof root === 'string' ? '' : root.prefix;
     try {
       const out = execFileSync('git', ['status', '--porcelain'], {
-        cwd: dir,
+        cwd: root.dir,
         encoding: 'utf8',
         timeout: 30000
       });
@@ -165,7 +167,7 @@ function gitChangedFiles(workspace) {
         .split('\n')
         .map((line) => line.trim())
         .filter(Boolean)
-        .forEach((line) => files.push(`${prefix}${line.slice(2).trim()}`));
+        .forEach((line) => files.push(`${root.prefix}${line.slice(2).trim()}`));
     } catch (_err) {
       continue;
     }
@@ -220,6 +222,11 @@ async function implementDemand(api, cfg, state, demand, { cardFile, log = () => 
     entry.impl = { status: 'skipped', reason: `not_approved:${demand.ai_stage}`, at: at() };
     return { ok: false, reason: 'not_approved' };
   }
+  // 别人正在实施且锁未过期时不抢
+  if (String(demand.ai_stage) === 'implementing' && !demand.ai_lock_expired) {
+    entry.impl = { status: 'skipped', reason: 'locked', at: at() };
+    return { ok: false, reason: 'locked' };
+  }
 
   // 分析产物门禁：防止把空方案/无效分析直接实施
   const analysisLen = String(demand.ai_analysis_markdown || '').trim().length;
@@ -247,13 +254,15 @@ async function implementDemand(api, cfg, state, demand, { cardFile, log = () => 
   }
 
   const card = cardFile || entry.card;
-  const promptFile = writeImplementationPrompt(cfg, demand, card);
+  const assets = await downloadDemandAssets(api, cfg, demand, log);
+  const promptFile = writeImplementationPrompt(cfg, demand, card, assets);
   entry.impl = { status: 'running', attempts, started_at: at(), prompt: promptFile };
   log(`#${demand.id} 开始自动实施（${impl.command}，工作目录 ${workspace}）`);
 
   const before = gitChangedFiles(workspace);
   const result = await runAgent(cfg, promptFile, demand.id, { auto: impl, log_prefix: 'implement' });
-  const changed = newFiles(before, gitChangedFiles(workspace));
+  const after = gitChangedFiles(workspace);
+  const changed = newFiles(before, after);
   const parsed = parseImplementationOutput(result.output);
 
   const problems = [];
@@ -262,7 +271,16 @@ async function implementDemand(api, cfg, state, demand, { cardFile, log = () => 
   if (parsed.implementation_summary.length < 30) problems.push('实施说明过短');
   if (!parsed.tests.length) problems.push('未记录任何测试结果');
   if (parsed.tests.some((item) => item.status !== 'pass')) problems.push('存在失败的测试');
-  if (before && changed.length === 0) problems.push('工作目录未检测到代码改动');
+  if (before && changed.length === 0) {
+    // 兼容重跑：改动已落在工作区（上次已实施）时，只要回传的文件确实处于改动状态即可
+    const existing = after || [];
+    const claimedAll =
+      parsed.files_changed.length > 0 &&
+      parsed.files_changed.every((file) =>
+        existing.some((item) => item === file || item.endsWith(`/${file}`) || file.endsWith(item))
+      );
+    if (!claimedAll) problems.push('工作目录未检测到代码改动');
+  }
 
   const verify = runVerifyCommands(impl.verify_commands, workspace);
   const verifyFailed = verify.filter((item) => item.status !== 'pass');
@@ -286,13 +304,14 @@ async function implementDemand(api, cfg, state, demand, { cardFile, log = () => 
     return { ok: false, reason: 'not_compliant', problems, log: result.logFile };
   }
 
+  const fileCount = changed.length || parsed.files_changed.length;
   try {
     await api.completeImplementation(demand.id, {
       implementation_summary: parsed.implementation_summary,
       public_note: safePublicNote(parsed.public_note),
       actual_hours: parsed.actual_hours,
       work_log_note: parsed.implementation_summary.slice(0, 160),
-      internal_note: `自动实施完成：改动 ${changed.length} 个文件，测试 ${parsed.tests.length} 项通过`,
+      internal_note: `自动实施完成：改动 ${fileCount} 个文件，测试 ${parsed.tests.length} 项通过`,
       agent_name: cfg.label || cfg.name
     });
   } catch (err) {
@@ -320,15 +339,15 @@ async function implementDemand(api, cfg, state, demand, { cardFile, log = () => 
     finished_at: at(),
     log: result.logFile,
     hours: parsed.actual_hours || null,
-    files: changed.length,
+    files: fileCount,
     tests: parsed.tests.length
   };
   log(
-    `#${demand.id} 自动实施已完成（改动 ${changed.length} 个文件，${parsed.tests.length} 项测试通过，实际 ${
+    `#${demand.id} 自动实施已完成（改动 ${fileCount} 个文件，${parsed.tests.length} 项测试通过，实际 ${
       parsed.actual_hours || '-'
     }h）`
   );
-  return { ok: true, log: result.logFile, files: changed.length, tests: parsed.tests.length };
+  return { ok: true, log: result.logFile, files: fileCount, tests: parsed.tests.length };
 }
 
 module.exports = {
