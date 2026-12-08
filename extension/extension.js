@@ -674,10 +674,20 @@ function renderDetail(profile, demand, card) {
     ${kv('认领人', demand.ai_claimed_by)}
   </div>
 
-  ${section('需求描述', `<div class="body">${esc(demand.content || '')}</div>`)}
+  ${section(
+    '需求描述',
+    demand.content && demand.content.trim()
+      ? `<div class="body">${esc(demand.content)}</div>`
+      : '<p class="muted">平台未填写需求正文，可结合评论动态、截图与附件判断。</p>'
+  )}
   ${section('截图', imagesHtml)}
   ${section('附件', attachmentsHtml)}
-  ${section('AI 分析', `<div class="body">${esc(demand.ai_analysis_markdown || '')}</div>`)}
+  ${section(
+    'AI 分析',
+    demand.ai_analysis_markdown && demand.ai_analysis_markdown.trim()
+      ? `<div class="body">${esc(demand.ai_analysis_markdown)}</div>`
+      : ''
+  )}
   ${section('拟改造清单', changesHtml)}
   ${section(
     '人工审批意见',
@@ -880,4 +890,4 @@ function deactivate() {
   if (timer) clearInterval(timer);
 }
 
-module.exports = { activate, deactivate, renderDetail };
+module.exports = { activate, deactivate, renderDetail, TaskTreeProvider, ConnectionsProvider };
