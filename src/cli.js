@@ -10,6 +10,7 @@ const {
   HOME_DIR,
   loadConfig,
   loadRaw,
+  saveRaw,
   addProfile,
   setDefaultProfile,
   removeProfile,
@@ -23,6 +24,7 @@ const { loadState, saveState, readPid, isRunning, stopProfile } = require('./sta
 const { syncOnce } = require('./sync');
 const { dispatchDemand } = require('./tasks');
 const { runDaemons } = require('./daemon');
+const { analyzeDemand } = require('./auto');
 
 const BIN = path.resolve(__dirname, '..', 'bin', 'wepivot.js');
 const TEMPLATE_RULES = path.resolve(__dirname, '..', 'templates', 'agent-rules.md');
@@ -62,6 +64,8 @@ function help() {
   wepivot profile show [name]
 
 运行：
+  wepivot auto [--on|--off] [--command "<cmd>"] [--workspace <dir>] [--detect]
+  wepivot auto --id <id>                      对单条需求执行一次自动分析
   wepivot rules [--refresh] [--json] [--profile <name>]
                                              拉取/查看平台下发的 Agent 规则（连接后第一步）
   wepivot status [--profile <name>] [--json]
@@ -277,6 +281,104 @@ async function cmdRules(flags) {
   console.log(rules.instructions || '（平台未返回规则文本）');
 }
 
+function detectAgents() {
+  const { execFileSync } = require('child_process');
+  const found = [];
+  for (const bin of ['cursor-agent', 'claude', 'codex']) {
+    try {
+      execFileSync('sh', ['-c', `command -v ${bin}`], { stdio: 'ignore' });
+      found.push(bin);
+    } catch (_err) {
+      /* not found */
+    }
+  }
+  return found;
+}
+
+function recommendedCommand(bin) {
+  if (bin === 'cursor-agent') {
+    return 'cursor-agent -p --mode plan --trust "$(cat {prompt})"';
+  }
+  if (bin === 'claude') return 'claude -p "$(cat {prompt})"';
+  if (bin === 'codex') return 'codex exec "$(cat {prompt})"';
+  return '';
+}
+
+async function cmdAuto(flags) {
+  const cfg = requireConfig(loadCfg(flags));
+
+  if (flags.detect) {
+    const found = detectAgents();
+    if (!found.length) {
+      console.log('未检测到可用的 Agent CLI（cursor-agent / claude / codex）');
+      return;
+    }
+    console.log('检测到：');
+    for (const bin of found) {
+      console.log(`  ${bin} → wepivot auto --on --command '${recommendedCommand(bin)}'`);
+    }
+    return;
+  }
+
+  const raw = loadRaw();
+  const profile = raw.profiles[cfg.name];
+  const auto = { ...(profile.auto_analysis || {}) };
+
+  if (flags.on || flags.off || flags.command || flags.workspace || flags.timeout) {
+    if (flags.on) auto.enabled = true;
+    if (flags.off) auto.enabled = false;
+    if (flags.command) auto.command = String(flags.command);
+    if (flags.workspace) auto.workspace = path.resolve(String(flags.workspace));
+    if (flags.timeout) auto.timeout_minutes = Number(flags.timeout);
+    if (auto.enabled && !auto.command) {
+      const fallback = detectAgents()[0];
+      if (fallback) auto.command = recommendedCommand(fallback);
+    }
+    profile.auto_analysis = auto;
+    saveRaw(raw);
+    console.log(`[${cfg.name}] 自动分析：${auto.enabled ? '已开启' : '已关闭'}`);
+    if (auto.command) console.log(`  命令：${auto.command}`);
+    if (auto.workspace) console.log(`  工作目录：${auto.workspace}`);
+    console.log(`  超时：${auto.timeout_minutes || 20} 分钟`);
+    return;
+  }
+
+  if (flags.id) {
+    const api = new WepivotApi(cfg);
+    const state = loadState(cfg.name);
+    const demand = await api.getDemand(flags.id);
+    if (!demand) throw new Error(`需求 #${flags.id} 不存在`);
+    const out = await dispatchDemand(api, cfg, state, flags.id, {});
+    const cardFile = out.skipped
+      ? (state.queue[String(flags.id)] || {}).card
+      : out.file;
+    const result = await analyzeDemand(api, cfg, state, demand, {
+      cardFile,
+      log: (msg) => console.log(msg)
+    });
+    saveState(cfg.name, state);
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  const status = {
+    profile: cfg.name,
+    enabled: Boolean(auto.enabled),
+    command: auto.command || '',
+    workspace: auto.workspace || '',
+    timeout_minutes: auto.timeout_minutes || 20,
+    detected: detectAgents()
+  };
+  if (flags.json) {
+    console.log(JSON.stringify(status, null, 2));
+    return;
+  }
+  console.log(`[${status.profile}] 自动分析：${status.enabled ? '已开启' : '未开启'}`);
+  console.log(`  命令：${status.command || '（未配置）'}`);
+  console.log(`  工作目录：${status.workspace || '（未配置，使用当前目录）'}`);
+  if (status.detected.length) console.log(`  可用 CLI：${status.detected.join(', ')}`);
+}
+
 function cmdStatus(flags) {
   if (flags.all || flags.json) {
     const profiles = listProfiles();
@@ -298,6 +400,7 @@ function cmdStatus(flags) {
         queue_pending: Object.values(state.queue || {}).filter((q) => !q.acked).length,
         queue_total: Object.keys(state.queue || {}).length,
         stats: state.stats,
+        auto_analysis: (loadRaw().profiles[item.name] || {}).auto_analysis || {},
         inbox_dir: item.inbox_dir
       };
     });
@@ -327,6 +430,7 @@ function cmdStatus(flags) {
   console.log(`  最近扫描：${state.last_sync_at || '-'}`);
   console.log(`  心跳：${state.heartbeat_at || '-'}`);
   console.log(`  队列：${items.filter((item) => !item.acked).length} 待处理 / ${items.length} 总计`);
+  console.log(`  自动分析：${cfg.auto_analysis && cfg.auto_analysis.enabled ? '已开启' : '未开启'}`);
   console.log(`  收件箱：${cfg.inbox_dir}`);
   if (state.stats) console.log(`  统计：${JSON.stringify(state.stats)}`);
 }
@@ -632,6 +736,9 @@ async function main(argv) {
         break;
       case 'rules':
         await cmdRules(flags);
+        break;
+      case 'auto':
+        await cmdAuto(flags);
         break;
       case 'status':
         cmdStatus(flags);

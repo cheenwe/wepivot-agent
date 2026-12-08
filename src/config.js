@@ -10,6 +10,13 @@ const HOME_DIR = process.env.WEPIVOT_HOME || path.join(os.homedir(), '.wepivot')
 const CONFIG_PATH = path.join(HOME_DIR, 'config.json');
 const INBOX_ROOT = path.join(os.homedir(), 'workspace', 'ai', 'wepivot-agent', 'inbox');
 
+const AUTO_DEFAULTS = {
+  enabled: false,
+  command: '',
+  workspace: '',
+  timeout_minutes: 20
+};
+
 const SHARED_DEFAULTS = {
   default_profile: '',
   poll: { wait_seconds: 20, idle_backoff_ms: 1000, max_backoff_ms: 60000 },
@@ -57,7 +64,8 @@ function newProfile(name, seed = {}) {
     token: seed.token || '',
     project_uuid: seed.project_uuid || '',
     inbox_dir: seed.inbox_dir || path.join(INBOX_ROOT, name),
-    dispatch: deepMerge({ command: '', open_editor: '' }, seed.dispatch || {})
+    dispatch: deepMerge({ command: '', open_editor: '' }, seed.dispatch || {}),
+    auto_analysis: deepMerge(AUTO_DEFAULTS, seed.auto_analysis || {})
   };
 }
 
@@ -139,7 +147,8 @@ function loadConfig({ profile, workspace } = {}) {
       poll: raw.poll,
       sync_interval_ms: raw.sync_interval_ms,
       stages: raw.stages,
-      inbox_root: raw.inbox_root
+      inbox_root: raw.inbox_root,
+      auto_analysis: AUTO_DEFAULTS
     },
     found
   );
@@ -232,6 +241,7 @@ module.exports = {
   ensureDir,
   loadConfig,
   loadRaw,
+  saveRaw,
   addProfile,
   setDefaultProfile,
   removeProfile,

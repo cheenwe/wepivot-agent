@@ -163,6 +163,18 @@ async function fetchStatus(profile) {
   return res.data;
 }
 
+async function updateBadge() {
+  if (!tasksViewRef) return;
+  const res = await runJson(['status', '--all', '--json']);
+  const list = Array.isArray(res.data) ? res.data : [];
+  const pending = list.reduce((sum, item) => sum + (item.queue_pending || 0), 0);
+  const autoOn = list.filter((item) => item.auto_analysis && item.auto_analysis.enabled).length;
+  tasksViewRef.badge = pending
+    ? { value: pending, tooltip: `${pending} 个待处理任务` }
+    : undefined;
+  tasksViewRef.description = autoOn ? `自动分析已开（${autoOn}）` : '';
+}
+
 async function refreshStatus() {
   if (!statusItem) return;
   const profile = resolveProfile();
@@ -185,9 +197,11 @@ async function refreshStatus() {
     `daemon：${data.daemon_running ? `运行中 pid=${data.pid}` : '未运行'}`,
     `游标：${data.cursor}  |  待处理：${data.queue_pending ?? 0}`,
     `心跳：${data.heartbeat_at || '-'}`,
+    `自动分析：${data.auto_analysis && data.auto_analysis.enabled ? '已开启' : '未开启'}`,
     '点击查看任务队列'
   ].join('\n');
   statusItem.command = 'wepivot.showQueue';
+  await updateBadge();
 }
 
 function workspaceFolderName() {
@@ -417,6 +431,7 @@ async function commandOpenLog() {
 // ===== 侧边栏：任务树 / 连接树 =====
 const STAGE_LABELS = { analysis: '需求分析', implementation: '批准后实施' };
 let tasksProviderRef = null;
+let tasksViewRef = null;
 
 async function queueItems(profile) {
   const res = await runJson(['queue', '--json', '--all', '--profile', profile]);
@@ -799,8 +814,12 @@ function activate(context) {
   const tasksProvider = new TaskTreeProvider();
   const connectionsProvider = new ConnectionsProvider();
   tasksProviderRef = tasksProvider;
+  tasksViewRef = vscode.window.createTreeView('wepivot.tasks', {
+    treeDataProvider: tasksProvider,
+    showCollapseAll: false
+  });
   context.subscriptions.push(
-    vscode.window.registerTreeDataProvider('wepivot.tasks', tasksProvider),
+    tasksViewRef,
     vscode.window.registerTreeDataProvider('wepivot.connections', connectionsProvider)
   );
 
@@ -809,6 +828,27 @@ function activate(context) {
 
   register('wepivot.setup', commandSetup);
   register('wepivot.importFromClipboard', commandImportClipboard);
+  register('wepivot.toggleAuto', async () => {
+    const profile = resolveProfile();
+    if (!profile) return commandSetup();
+    const res = await runJson(['auto', '--status', '--json', '--profile', profile]);
+    const enabled = Boolean(res.data && res.data.enabled);
+    const out = await run(['auto', enabled ? '--off' : '--on', '--profile', profile]);
+    if (!out.ok) {
+      vscode.window.showErrorMessage(`切换失败：${out.stderr || out.stdout}`);
+      return;
+    }
+    if (enabled) {
+      await stopMonitor(profile);
+    } else {
+      await stopMonitor(profile);
+      await startMonitor(profile);
+    }
+    await refreshStatus();
+    vscode.window.showInformationMessage(
+      enabled ? `[${profile}] 已关闭自动分析` : `[${profile}] 已开启自动分析，监控已重启生效`
+    );
+  });
   register('wepivot.refreshTasks', async () => {
     tasksProvider.refresh();
     connectionsProvider.refresh();

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 EXT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/extension"
-NAME="cheenwe.wepivot-agent-0.3.0"
+NAME="cheenwe.wepivot-agent-0.4.0"
 TARGETS=(
   "$HOME/.trae-cn/extensions"
   "$HOME/.cursor/extensions"

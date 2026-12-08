@@ -6,6 +6,7 @@ const { loadState, saveState, rememberEvent, acquireLock, releaseLock } = requir
 const { syncOnce } = require('./sync');
 const { dispatchDemand } = require('./tasks');
 const { ensureRules } = require('./rules');
+const { analyzeDemand } = require('./auto');
 
 function stamp() {
   const d = new Date();
@@ -58,6 +59,44 @@ async function runOne(cfg, ctx) {
   let lastSyncAt = 0;
   let backoff = cfg.poll.idle_backoff_ms;
 
+  // ---- 自动分析调度：同一连接串行执行，避免并发抢占 ----
+  const autoPending = new Set();
+  let autoChain = Promise.resolve();
+
+  const scheduleAuto = (demandId, cardFile) => {
+    if (!cfg.auto_analysis || !cfg.auto_analysis.enabled) return;
+    const key = String(demandId);
+    if (autoPending.has(key)) return;
+    const entry = state.queue[key];
+    if (entry && entry.auto && ['submitted', 'skipped', 'gave_up'].includes(entry.auto.status)) return;
+    autoPending.add(key);
+    autoChain = autoChain.then(async () => {
+      try {
+        const demand = await api.getDemand(demandId);
+        if (!demand) return;
+        if (!['pending_analysis', 'rejected'].includes(String(demand.ai_stage))) return;
+        const out = await analyzeDemand(api, cfg, state, demand, {
+          cardFile: cardFile || (entry && entry.card),
+          log
+        });
+        if (out && out.ok) log(`#${demandId} 自动分析完成`);
+        saveState(cfg.name, state);
+      } catch (err) {
+        log(`自动分析异常：#${demandId} ${err.message}`);
+      } finally {
+        autoPending.delete(key);
+      }
+    });
+  };
+
+  const scheduleQueuedAnalysis = () => {
+    if (!cfg.auto_analysis || !cfg.auto_analysis.enabled) return;
+    for (const [id, entry] of Object.entries(state.queue || {})) {
+      if (entry.stage !== 'analysis' || entry.acked) continue;
+      scheduleAuto(id, entry.card);
+    }
+  };
+
   while (!ctx.stopping) {
     try {
       // 平台规则每 6 小时自动刷新一次，保证后续实施始终按最新规则
@@ -76,6 +115,7 @@ async function runOne(cfg, ctx) {
         lastSyncAt = Date.now();
         saveState(cfg.name, state);
         log(`[sync] 分发 ${out.dispatched}，跳过 ${out.skipped}，失败 ${out.failed}；游标 ${state.cursor}`);
+        scheduleQueuedAnalysis();
       }
 
       // 长轮询会挂起 20 秒，先落心跳，status 里能立刻看到存活
@@ -103,7 +143,10 @@ async function runOne(cfg, ctx) {
         for (const demandId of demandIds) {
           try {
             const out = await dispatchDemand(api, cfg, state, demandId, { source: 'event' });
-            if (!out.skipped) log(`[event] 分发 #${demandId}（${out.stage}）→ ${out.file}`);
+            if (!out.skipped) {
+              log(`[event] 分发 #${demandId}（${out.stage}）→ ${out.file}`);
+              if (out.stage === 'analysis') scheduleAuto(demandId, out.file);
+            }
           } catch (err) {
             log(`[event] 分发 #${demandId} 失败：${err.message}`);
           }

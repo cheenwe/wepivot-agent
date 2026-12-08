@@ -18,6 +18,7 @@
 | 接收与分发任务 | 卡片落到 `inbox/<连接名>/<阶段>/`，支持 shell 钩子与自动打开编辑器；`wepivot queue` 统一查看 |
 | 只配域名 + Token 即可用 | 复制平台凭证文本 → 一键导入（剪贴板自动解析），配置存 `~/.wepivot/config.json`（600） |
 | 支持 Trae / Cursor / WorkBuddy 等 | 标准 MCP（stdio）服务 + 编辑器扩展，按窗口绑定不同项目 / Token |
+| 进入分析队列后自动分析 | 可开启 `auto_analysis`：daemon 自动认领 → 调用本地 Agent CLI（只读）→ 解析报告 → 提交送审 |
 | 项目放在 ~/workspace/ai | 本项目即 `~/workspace/ai/wepivot-agent` |
 
 ## 架构
@@ -106,6 +107,40 @@ wepivot daemon --profile <连接名>    # 只跑某个连接
 wepivot daemon --stop                # 停止全部连接
 ```
 
+## 自动分析（可选）
+
+开启后，需求一旦进入分析队列，daemon 会自动完成「认领 → 只读分析 → 提交送审 → 回填预估工时」，
+不再需要人工点开处理。
+
+```bash
+# 查看可用 Agent CLI 与推荐命令
+wepivot auto --detect
+
+# 开启（示例：Cursor CLI 只读 plan 模式）
+wepivot auto --on \
+  --command 'cursor-agent -p --mode plan --trust "$(cat {prompt})"' \
+  --workspace ~/workspace/project/<项目目录> \
+  --timeout 15
+
+# 单条试跑 / 关闭 / 查看状态
+wepivot auto --id 21
+wepivot auto --off
+wepivot auto --status --json
+```
+
+工作机制：
+
+- **只读**：默认用 Agent CLI 的 plan / 只读模式，分析过程不改代码、不提交 git；
+- **认领先行**：运行器直接调 `claim_analysis`，409 自动跳过；失败或输出不合规会 `release` 释放锁；
+- **输出契约**：要求 Agent 先给 Markdown 报告，再给一个 JSON 块（`estimated_hours` + `proposed_changes`）；
+  缺 JSON、正文过短、出现「请确认/无法执行」等推诿话术都会判定不合规，不提交；
+- **失败重试**：同一条需求最多自动重试 2 次，仍失败则标记 `gave_up`，避免反复消耗额度；
+- **串行执行**：同一连接同一时间只跑一个分析，避免并发抢占与互相覆盖；
+- **日志**：`~/.wepivot/logs/auto-<连接名>-<需求ID>.log`，提示词在 `~/.wepivot/auto/<连接名>-<需求ID>.md`。
+
+> 存量连接开启自动分析后需重启后台监控（`wepivot daemon --stop && wepivot daemon`，或
+> `wepivot service install` 重载）才生效；编辑器扩展里的「切换自动分析」会自动重启监控。
+
 ## 平台规则同步（连接后第一步）
 
 Agent 连上后必须先拉取平台规则，后续分析与实施都以它为准（本地规则文件冲突时以平台规则优先）：
@@ -150,12 +185,12 @@ wepivot profile import --file conn.txt    # 从文件读取
 
 `extension/` 是一个标准 VS Code 系扩展（Trae / Cursor / WorkBuddy 通用），安装后：
 
-- **左侧活动栏**新增 `wepivot-agent` 图标：
+- **左侧活动栏**新增 `wepivot-agent` 图标，图标上带**待处理数量徽标**，视图标题旁显示「自动分析已开」：
   - 「任务」视图：按连接 / 阶段（需求分析、批准后实施）分组展示任务，未处理高亮，45 秒自动刷新；
   - 「连接」视图：列出全部连接与运行状态，点击即可把当前窗口绑定到该连接；
 - **点击任务打开详情面板**（Webview）：需求描述、截图、附件、AI 分析、拟改造清单、人工审批意见、
   实施结果、评论与动态时间线；面板内可刷新、打开任务卡片、下载附件、打开截图原图；
-- 视图标题栏与任务行内提供：刷新、立即同步、打开卡片、标记已处理；
+- 视图标题栏与任务行内提供：刷新、立即同步、切换自动分析、打开卡片、标记已处理；
 - 状态栏显示「当前窗口连接 + 待处理数」，点击查看任务队列；
 - 命令面板提供：`配置当前窗口连接`、`从剪贴板导入连接`、`切换连接`、`启动/停止后台监控`、`立即同步任务`、`查看任务队列`、`打开需求详情`、`刷新任务`、`查看监控日志`；
 - 绑定连接时自动把该窗口的 MCP 配置写到 `.trae/mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json`（带 `--profile` 与 `--project`，保证不同窗口用不同 Token）；

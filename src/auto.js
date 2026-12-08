@@ -1,0 +1,291 @@
+// 自动分析：认领 → 调用本地 Agent CLI（只读）→ 解析结果 → 提交平台
+// 目标：需求进入分析队列后无需人工介入，daemon 自动完成分析并送审
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+const { ensureDir } = require('./config');
+const { loadCachedRules } = require('./rules');
+
+function promptPath(cfg, demandId) {
+  const dir = path.join(cfg.home_dir || '.', 'auto');
+  ensureDir(dir);
+  return path.join(dir, `${cfg.name}-${demandId}.md`);
+}
+
+function logPath(cfg, demandId) {
+  const dir = path.join(cfg.home_dir || '.', 'logs');
+  ensureDir(dir);
+  return path.join(dir, `auto-${cfg.name}-${demandId}.log`);
+}
+
+function buildPrompt(cfg, demand, cardFile) {
+  const rules = loadCachedRules(cfg.name);
+  const rulesText = (rules && rules.instructions) || '（平台规则未缓存，按任务卡片要求执行）';
+  return `你是 WePivot 项目的需求分析 Agent，以只读模式独立完成分析并直接输出结果。
+
+## 硬性约束
+- 你必须独立完成分析，禁止向用户提问、禁止请求确认、禁止输出"请确认/需要您/无法执行/被拒绝"之类的话。
+- 禁止调用任何工具或 MCP（认领、提交、文档、工时全部由外部运行器负责，你只负责产出内容）。
+- 只做只读分析：禁止修改、创建、删除任何项目文件，禁止 git 提交，禁止发版。
+- 分析必须基于真实代码，不得臆造文件路径或不存在的接口；信息不足时按最合理方案推进，并在风险部分写明假设。
+
+## 平台规则（最高优先级）
+${rulesText}
+
+## 任务卡片
+${fs.readFileSync(cardFile, 'utf8')}
+
+## 输出格式（严格遵守）
+先输出 Markdown 分析报告，结构：
+### 背景与问题定位
+### 现状与根因
+### 具体改造点（逐条列出文件/模块与改动内容）
+### 影响面与风险
+### 测试与验收建议
+
+报告之后，必须追加且仅追加一个 JSON 代码块（这是机器解析用的，格式错误会导致提交失败）：
+\`\`\`json
+{
+  "estimated_hours": 3,
+  "proposed_changes": [
+    { "target": "相对路径/模块", "action": "modify", "summary": "改造说明", "risk": "low" }
+  ],
+  "note": "一句话说明方案要点（proposed_changes 至少 1 条，确无代码改动时填文档或配置项）"
+}
+\`\`\`
+`;
+}
+
+function writePrompt(cfg, demand, cardFile) {
+  const file = promptPath(cfg, demand.id);
+  fs.writeFileSync(file, buildPrompt(cfg, demand, cardFile), 'utf8');
+  return file;
+}
+
+/** 从 Agent 输出里解析 Markdown 报告与 JSON 参数 */
+function parseAgentOutput(text) {
+  const raw = String(text || '');
+  const blocks = [...raw.matchAll(/```json\s*([\s\S]*?)```/gi)];
+  let meta = {};
+  if (blocks.length) {
+    const last = blocks[blocks.length - 1];
+    try {
+      meta = JSON.parse(last[1]);
+    } catch (_err) {
+      meta = {};
+    }
+  }
+  let markdown = raw;
+  if (blocks.length) markdown = raw.replace(blocks[blocks.length - 1][0], '');
+  markdown = markdown
+    .replace(/^\s*```(?:markdown|md)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+
+  const changes = Array.isArray(meta.proposed_changes)
+    ? meta.proposed_changes
+        .filter((item) => item && item.target)
+        .map((item) => ({
+          target: String(item.target),
+          action: item.action || 'modify',
+          summary: item.summary || '',
+          risk: item.risk || 'low'
+        }))
+    : [];
+
+  return {
+    markdown,
+    hasJson: blocks.length > 0,
+    estimated_hours: Number(meta.estimated_hours) || undefined,
+    proposed_changes: changes,
+    note: meta.note || ''
+  };
+}
+
+function runAgent(cfg, promptFile, demandId) {
+  const auto = cfg.auto_analysis || {};
+  const command = String(auto.command || '').replace(/\{prompt\}/g, promptFile);
+  const logFile = logPath(cfg, demandId);
+  const fd = fs.openSync(logFile, 'w');
+
+  return new Promise((resolve) => {
+    const child = spawn('sh', ['-c', command], {
+      cwd: auto.workspace || process.cwd(),
+      stdio: ['ignore', fd, fd],
+      env: {
+        ...process.env,
+        // launchd / 守护进程的 PATH 往往缺少用户级 CLI 目录
+        PATH: [
+          process.env.PATH || '',
+          '/usr/local/bin',
+          '/opt/homebrew/bin',
+          path.join(os.homedir(), '.local/bin'),
+          path.join(os.homedir(), '.npm-global/bin')
+        ]
+          .filter(Boolean)
+          .join(':'),
+        WEPIVOT_PROFILE: cfg.name,
+        WEPIVOT_DEMAND_ID: String(demandId),
+        WEPIVOT_PROMPT_FILE: promptFile,
+        WEPIVOT_LOG_FILE: logFile,
+        WEPIVOT_DOMAIN: cfg.domain
+      }
+    });
+
+    const timeoutMs = Math.max(Number(auto.timeout_minutes) || 20, 1) * 60 * 1000;
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch (_err) {
+        /* ignore */
+      }
+    }, timeoutMs);
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      fs.closeSync(fd);
+      let output = '';
+      try {
+        output = fs.readFileSync(logFile, 'utf8');
+      } catch (_err) {
+        output = '';
+      }
+      resolve({ code, output, logFile });
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      try {
+        fs.closeSync(fd);
+      } catch (_err) {
+        /* ignore */
+      }
+      resolve({ code: -1, output: `启动失败：${err.message}`, logFile });
+    });
+  });
+}
+
+/**
+ * 对一条需求执行自动分析：认领 → Agent 分析 → 提交 → 预估工时
+ */
+async function analyzeDemand(api, cfg, state, demand, { cardFile, log = () => {} } = {}) {
+  const auto = cfg.auto_analysis || {};
+  if (!auto.enabled) return { ok: false, reason: 'disabled' };
+  if (!auto.command) return { ok: false, reason: 'no_command' };
+
+  const entry = state.queue[String(demand.id)] || {};
+  state.queue[String(demand.id)] = entry;
+  entry.auto = { status: 'claiming', started_at: new Date().toISOString() };
+
+  try {
+    await api.claimAnalysis(demand.id);
+  } catch (err) {
+    if (err.status === 409) {
+      entry.auto = { status: 'skipped', reason: 'claimed_by_other', at: new Date().toISOString() };
+      log(`#${demand.id} 已被其他 Agent 认领，跳过`);
+      return { ok: false, reason: 'conflict' };
+    }
+    entry.auto = { status: 'failed', reason: err.message, at: new Date().toISOString() };
+    log(`#${demand.id} 认领失败：${err.message}`);
+    return { ok: false, reason: 'claim_failed', error: err.message };
+  }
+
+  const card = cardFile || entry.card;
+  if (!card || !fs.existsSync(card)) {
+    try {
+      await api.release(demand.id, '任务卡片缺失，无法自动分析');
+    } catch (_err) {
+      /* ignore */
+    }
+    entry.auto = { status: 'failed', reason: 'card_missing', at: new Date().toISOString() };
+    return { ok: false, reason: 'card_missing' };
+  }
+
+  const promptFile = writePrompt(cfg, demand, card);
+  entry.auto = { status: 'running', started_at: new Date().toISOString(), prompt: promptFile };
+  log(`#${demand.id} 开始自动分析（${auto.command}）`);
+
+  const result = await runAgent(cfg, promptFile, demand.id);
+  const parsed = parseAgentOutput(result.output);
+  const attempts = (entry.auto && entry.auto.attempts ? entry.auto.attempts : 0) + 1;
+
+  const badText = /请确认|需要您|无法执行|无法完成|被拒绝|暂无法|无法调用/.test(
+    parsed.markdown.slice(0, 500)
+  );
+  const compliant =
+    result.code === 0 &&
+    parsed.hasJson &&
+    parsed.markdown.length >= 200 &&
+    parsed.proposed_changes.length >= 1 &&
+    !badText;
+
+  if (!compliant) {
+    try {
+      await api.release(demand.id, '自动分析未产出有效结果，已释放');
+    } catch (_err) {
+      /* ignore */
+    }
+    entry.auto = {
+      status: attempts >= 2 ? 'gave_up' : 'failed',
+      reason: `non_compliant_exit_${result.code}`,
+      attempts,
+      log: result.logFile,
+      at: new Date().toISOString()
+    };
+    log(
+      `#${demand.id} 自动分析输出不合规（exit=${result.code}，JSON=${parsed.hasJson}，字数=${
+        parsed.markdown.length
+      }），已释放认领，日志：${result.logFile}`
+    );
+    return { ok: false, reason: 'output_not_compliant', log: result.logFile };
+  }
+
+  try {
+    await api.submitAnalysis(demand.id, {
+      analysis_markdown: parsed.markdown,
+      estimated_hours: parsed.estimated_hours,
+      proposed_changes: parsed.proposed_changes,
+      note: parsed.note || '自动分析完成，等待批准',
+      create_document: false
+    });
+    if (parsed.estimated_hours) {
+      try {
+        await api.estimate(demand.id, {
+          estimated_hours: parsed.estimated_hours,
+          note: '自动分析预估'
+        });
+      } catch (_err) {
+        /* 工时回填失败不影响主流程 */
+      }
+    }
+    entry.acked = true;
+    entry.ack_note = '自动分析已提交，等待批准';
+    entry.auto = {
+      status: 'submitted',
+      attempts,
+      finished_at: new Date().toISOString(),
+      log: result.logFile,
+      hours: parsed.estimated_hours || null,
+      changes: parsed.proposed_changes.length
+    };
+    log(
+      `#${demand.id} 自动分析已提交（${parsed.proposed_changes.length} 个改造点，预估 ${
+        parsed.estimated_hours || '-'
+      }h）`
+    );
+    return { ok: true, log: result.logFile };
+  } catch (err) {
+    entry.auto = {
+      status: 'failed',
+      reason: `submit_failed:${err.message}`,
+      log: result.logFile,
+      at: new Date().toISOString()
+    };
+    log(`#${demand.id} 提交失败：${err.message}`);
+    return { ok: false, reason: 'submit_failed', error: err.message };
+  }
+}
+
+module.exports = { analyzeDemand, buildPrompt, parseAgentOutput, promptPath, logPath };

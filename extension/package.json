@@ -2,7 +2,7 @@
   "name": "wepivot-agent",
   "displayName": "wepivot-agent",
   "description": "按窗口绑定 WePivot 项目与 Agent Token：后台监控需求、分发任务卡片，并通过 MCP 让 Agent 直接认领与回传",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "cheenwe",
   "license": "UNLICENSED",
   "engines": {
@@ -72,6 +72,11 @@
       {
         "command": "wepivot.useProfile",
         "title": "WePivot: 用此连接绑定当前窗口"
+      },
+      {
+        "command": "wepivot.toggleAuto",
+        "title": "WePivot: 切换自动分析",
+        "icon": "$(play-circle)"
       }
     ],
     "configuration": {
@@ -126,6 +131,11 @@
           "command": "wepivot.refreshTasks",
           "when": "view == wepivot.tasks",
           "group": "navigation@1"
+        },
+        {
+          "command": "wepivot.toggleAuto",
+          "when": "view == wepivot.tasks",
+          "group": "navigation@3"
         },
         {
           "command": "wepivot.syncNow",
