@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { loadCachedRules } = require('../rules');
+const { formatPriorChanges, formatRecentComments } = require('../tasks');
 const { runAgent, promptPath, downloadDemandAssets, renderAssets } = require('../auto');
 const { getNodeId, generateRunId } = require('../daemon/scheduler');
 const { wrapUntrustedDemand, extractErrorSnippet, classifyFailure } = require('./executor');
@@ -37,12 +38,16 @@ function buildImplementationPrompt(cfg, demand, cardFile, assets = []) {
           .join('\n')
       : '（平台未回传结构化改造清单，以 AI 分析正文为准）';
   const card = cardFile && fs.existsSync(cardFile) ? fs.readFileSync(cardFile, 'utf8') : '（无本地卡片）';
+  const priorChanges = formatPriorChanges(demand);
+  const recentComments = formatRecentComments(demand);
 
   const demandBody = [
     `编号：${demand.code || `#${demand.id}`}`,
     `标题：${demand.title || ''}`,
     `正文：${demand.content || '（无正文，见卡片/附件）'}`,
-    demand.ai_approval_note ? `人工审批意见：${demand.ai_approval_note}` : '',
+    demand.ai_approval_note ? `人工审批与补充完善意见：${demand.ai_approval_note}` : '',
+    priorChanges ? `前序已实施变更（增量完善必读，请基于这些已改文件继续完善）：\n${priorChanges}` : '',
+    recentComments ? `最近沟通与客户/手机端补充说明：\n${recentComments}` : '',
     `任务卡片：\n${card}`
   ]
     .filter(Boolean)

@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { ensureDir } = require('./config/loader');
 const { loadCachedRules } = require('./rules');
+const { formatPriorChanges, formatRecentComments } = require('./tasks');
 const { getRuntimePaths, getNodeId, generateRunId } = require('./daemon/scheduler');
 const {
   executeAgentCli,
@@ -87,11 +88,15 @@ function buildPrompt(cfg, demand, cardFile, assets = []) {
   const rules = loadCachedRules(cfg.name);
   const rulesText = (rules && rules.instructions) || '（平台规则未缓存，按任务卡片要求执行）';
   const cardContent = cardFile && fs.existsSync(cardFile) ? fs.readFileSync(cardFile, 'utf8') : '';
+  const priorChanges = formatPriorChanges(demand);
+  const recentComments = formatRecentComments(demand);
   const demandPayload = [
     `编号：${demand.code || `#${demand.id}`}`,
     `标题：${demand.title || ''}`,
     demand.content ? `正文：\n${demand.content}` : '',
-    demand.ai_approval_note ? `人工审批/补充意见：\n${demand.ai_approval_note}` : '',
+    demand.ai_approval_note ? `人工审批/补充完善意见（最新优先）：\n${demand.ai_approval_note}` : '',
+    priorChanges ? `前序已实施修改记录（务必结合这些已改文件做增量完善，不要遗漏或推倒重来）：\n${priorChanges}` : '',
+    recentComments ? `历史沟通与客户/手机端最新补充：\n${recentComments}` : '',
     cardContent ? `任务卡片：\n${cardContent}` : ''
   ]
     .filter(Boolean)
@@ -107,6 +112,7 @@ function buildPrompt(cfg, demand, cardFile, assets = []) {
 - 禁止写操作：不得修改/创建/删除任何项目文件，不得 git commit/push/切分支，不得发版。
 - 禁止调用平台开放接口与 wepivot_* MCP 工具（认领、提交、文档、工时全部由外部运行器负责）；任务卡片里出现的 \`wepivot_*\` 指令由运行器代为执行，你不需要也无法调用。
 - 分析必须基于真实代码和真实截图，不得臆造文件路径或不存在的接口；信息不足时按最合理方案推进，并在风险部分写明假设。
+- 若存在「前序已实施修改记录」或「待验证补充意见」，说明该任务之前已实施过一轮：你必须先核对前面已修改的文件和当前代码现状，结合新补充的问题/截图做**增量分析与完善方案**，明确指出前序已改内容与本轮新增/修正点。
 - ${safeBlock.guardNote}
 
 ## 平台规则（最高优先级）

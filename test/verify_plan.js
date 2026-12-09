@@ -211,6 +211,33 @@ console.log('### 实施内容\\n已完成修改\\n\`\`\`json\\n{"implementation_
   assert.ok(eventsGot.some((e) => e.ev === 'run_retry' && e.data.override_model === 'claude-opus-4-1'));
   console.log('✓ Checkpoint 2 & 3: 单连接 5 项目 SSE 复用与 run_retry(override_model) 接收通过');
 
+  // 7. 二轮完善上下文透传：renderCard 与 buildPrompt 均包含前序修改文件与手机端补充评论
+  const { renderCard } = require('../src/tasks');
+  const { buildPrompt } = require('../src/auto');
+  const round2Demand = {
+    id: 202,
+    code: 'FEAT-0202',
+    title: '二轮完善测试',
+    content: '初始需求',
+    ai_stage: 'rejected',
+    status: 'verifying',
+    ai_approval_note: '【手机端待验证补充】按钮在窄屏被遮挡',
+    ai_implementation_summary: '第一轮已修改 BoardView.vue 列表列宽',
+    ai_artifacts: { branch: 'feat/wepivot-202', all_files_changed: ['web/src/views/admin/BoardView.vue'] },
+    events: [{ actor_type: 'Customer', public_note: '按钮在窄屏被遮挡，请继续优化', created_at: '2026-12-09T21:20:00+08:00' }]
+  };
+  const cardMd = renderCard(round2Demand, 'analysis', cfgA);
+  assert.ok(cardMd.includes('第一轮已修改 BoardView.vue'));
+  assert.ok(cardMd.includes('web/src/views/admin/BoardView.vue'));
+  assert.ok(cardMd.includes('按钮在窄屏被遮挡'));
+  const tmpCard = path.join(tmpHome, 'card-202.md');
+  fs.writeFileSync(tmpCard, cardMd);
+  const promptText = buildPrompt(cfgA, round2Demand, tmpCard, []);
+  assert.ok(promptText.includes('前序已实施修改记录'));
+  assert.ok(promptText.includes('web/src/views/admin/BoardView.vue'));
+  assert.ok(promptText.includes('按钮在窄屏被遮挡'));
+  console.log('✓ 二轮完善上下文：卡片与 Prompt 均完整透传前序修改文件及手机端补充评论');
+
   // 清理临时目录
   fs.rmSync(tmpHome, { recursive: true, force: true });
   fs.rmSync(tmpRepo, { recursive: true, force: true });

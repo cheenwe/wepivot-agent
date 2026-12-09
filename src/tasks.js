@@ -74,8 +74,69 @@ function fingerprintOf(demand) {
     (demand.ai_approval_note || '').length,
     (demand.attachments || []).length,
     (demand.image_urls || []).length,
-    (demand.ai_analysis_markdown || '').length
+    (demand.ai_analysis_markdown || '').length,
+    (demand.ai_implementation_summary || '').length,
+    (demand.events || []).length
   ]);
+}
+
+function formatPriorChanges(demand) {
+  const parts = [];
+  const summary = String((demand && demand.ai_implementation_summary) || '').trim();
+  const artifacts = demand && demand.ai_artifacts && typeof demand.ai_artifacts === 'object' ? demand.ai_artifacts : null;
+
+  if (summary) {
+    parts.push('### 前序实施结果与变更说明', summary);
+  }
+  if (artifacts) {
+    const metaLines = [];
+    if (artifacts.branch) metaLines.push(`- 前序分支：\`${artifacts.branch}\``);
+    const files = Array.isArray(artifacts.all_files_changed) && artifacts.all_files_changed.length
+      ? artifacts.all_files_changed
+      : Array.isArray(artifacts.files_changed)
+        ? artifacts.files_changed
+        : [];
+    if (files.length) {
+      metaLines.push('- 前序已修改文件：');
+      files.forEach((f) => metaLines.push(`  - \`${f}\``));
+    }
+    if (Array.isArray(artifacts.tests) && artifacts.tests.length) {
+      metaLines.push('- 前序验证记录：');
+      artifacts.tests.slice(0, 8).forEach((t) => {
+        metaLines.push(`  - [${t.status || 'pass'}] \`${t.command || t.name || '-'}\`${t.detail ? `：${String(t.detail).slice(0, 120)}` : ''}`);
+      });
+    } else if (artifacts.test_result) {
+      metaLines.push(`- 前序测试结果：${artifacts.test_result}`);
+    }
+    if (metaLines.length) {
+      parts.push('### 前序改动文件与产物', metaLines.join('\n'));
+    }
+  }
+  return parts.join('\n\n');
+}
+
+function formatRecentComments(demand, limit = 15) {
+  const events = Array.isArray(demand && demand.events) ? demand.events : [];
+  const rows = events
+    .filter((ev) => {
+      if (!ev || ev.event_type === 'worklog') return false;
+      const pub = String(ev.public_note || '').trim();
+      const intl = String(ev.internal_note || '').trim();
+      return Boolean(pub || intl);
+    })
+    .slice(-limit);
+
+  if (!rows.length) return '';
+  return rows
+    .map((ev) => {
+      const time = ev.created_at ? String(ev.created_at).replace('T', ' ').slice(0, 16) : '';
+      const role = ev.actor_type === 'Customer' ? '客户/手机端' : ev.actor_name || '团队';
+      const pub = String(ev.public_note || '').trim();
+      const intl = String(ev.internal_note || '').trim();
+      const body = pub && intl && pub !== intl ? `${pub}（内部：${intl}）` : pub || intl;
+      return `- [${time}] **${role}**：${body}`;
+    })
+    .join('\n');
 }
 
 function renderCard(demand, stageKey, cfg) {
@@ -98,7 +159,15 @@ function renderCard(demand, stageKey, cfg) {
     lines.push('', '## 需求描述', '', String(demand.content).trim());
   }
   if (demand.ai_approval_note) {
-    lines.push('', '## 人工审批/退回意见', '', String(demand.ai_approval_note).trim());
+    lines.push('', '## 人工审批/退回与补充意见', '', String(demand.ai_approval_note).trim());
+  }
+  const priorChanges = formatPriorChanges(demand);
+  if (priorChanges) {
+    lines.push('', '## 前序修改与实施记录（二次完善必读）', '', priorChanges);
+  }
+  const recentComments = formatRecentComments(demand);
+  if (recentComments) {
+    lines.push('', '## 最近回复与补充说明（含手机端补充）', '', recentComments);
   }
   if (demand.ai_analysis_markdown) {
     lines.push('', '## 已有分析（提交/批准版本）', '', String(demand.ai_analysis_markdown).trim());
@@ -244,11 +313,13 @@ async function dispatchDemand(api, cfg, state, demandId, { force = false, source
 
 module.exports = {
   STAGE_LABELS,
+  AI_STAGE_LABELS,
+  STAGE_ACTIONS,
   stageKeyOf,
   fingerprintOf,
+  formatPriorChanges,
+  formatRecentComments,
   renderCard,
   dispatchDemand,
-  queueDir,
-  STAGE_LABELS,
-  AI_STAGE_LABELS
+  queueDir
 };

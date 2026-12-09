@@ -210,12 +210,26 @@ function createProfileWorker(cfg, semaphore) {
   const scheduleQueued = () => {
     for (const [id, entry] of Object.entries(state.queue || {})) {
       const st = entryStage(entry);
-      if (st === 'analysis' && !entry.acked) {
-        if (entry.ai_stage === 'rejected' && entry.auto && entry.auto.status === 'submitted') {
+      if (st === 'analysis') {
+        // 人工退回 / 手机端待验证补充重新进入分析：清理上一轮 submitted / acked 状态以触发二轮分析
+        if (['rejected', 'pending_analysis'].includes(String(entry.ai_stage || '')) && entry.auto && entry.auto.status === 'submitted') {
           entry.auto = undefined;
+          entry.acked = false;
         }
-        scheduleAuto(id, entry.card);
+        if (!entry.acked) scheduleAuto(id, entry.card);
       } else if (st === 'implementation') {
+        // 二轮批准后若 updated_at 晚于上一轮 impl.finished_at，重置 completed 状态允许继续实施
+        if (
+          entry.ai_stage === 'approved' &&
+          entry.impl &&
+          entry.impl.status === 'completed' &&
+          entry.updated_at &&
+          entry.impl.finished_at &&
+          String(entry.updated_at) > String(entry.impl.finished_at)
+        ) {
+          entry.impl = undefined;
+          entry.acked = false;
+        }
         scheduleImplement(id, entry.card);
       }
     }
@@ -251,6 +265,15 @@ function createProfileWorker(cfg, semaphore) {
     log(`[sse] 收到 task_dispatch：#${demandId}（${payload.event || payload.ai_stage || '-'}）`);
     try {
       const out = await dispatchDemand(api, cfg, state, demandId, { source: 'sse', force: true });
+      const entry = state.queue[String(demandId)];
+      if (entry && out.stage === 'analysis' && entry.auto && entry.auto.status === 'submitted') {
+        entry.auto = undefined;
+        entry.acked = false;
+      }
+      if (entry && out.stage === 'implementation' && entry.impl && entry.impl.status === 'completed') {
+        entry.impl = undefined;
+        entry.acked = false;
+      }
       saveState(cfg.name, state);
       if (!out.skipped) {
         if (out.stage === 'analysis') scheduleAuto(demandId, out.file);
