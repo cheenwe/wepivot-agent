@@ -703,6 +703,150 @@ function esc(value) {
     .replace(/"/g, '&quot;');
 }
 
+// 轻量 Markdown 渲染：标题、列表（含嵌套）、表格、围栏代码块、引用、行内样式
+// 不引入三方依赖，输出前统一做 HTML 转义，链接仅放行 http(s)/mailto
+function mdToHtml(markdown) {
+  const src = String(markdown || '').replace(/\r\n?/g, '\n');
+  if (!src.trim()) return '';
+
+  const blocks = [];
+  let text = src.replace(/```([\w+-]*)[ \t]*\n([\s\S]*?)```/g, (_m, lang, code) => {
+    const html = `<pre><code${lang ? ` class="lang-${esc(lang)}"` : ''}>${esc(code.replace(/\n$/, ''))}</code></pre>`;
+    return `\u0000B${blocks.push(html) - 1}\u0000`;
+  });
+
+  const inline = (value) =>
+    esc(value)
+      .replace(/`([^`]+)`/g, (_m, code) => `<code>${code}</code>`)
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^*\w])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+      .replace(/\[([^\]]+)\]\(([^()\s]+(?:\([^()]*\))?)\)/g, (_m, label, href) =>
+        /^(https?:|mailto:)/i.test(href) ? `<a href="${href}">${label}</a>` : `${label}（${href}）`
+      );
+
+  const lines = text.split('\n');
+  const out = [];
+  let paragraph = [];
+  let quote = [];
+  let listRoots = [];
+  let listStack = [];
+
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    out.push(`<p>${paragraph.map(inline).join('<br>')}</p>`);
+    paragraph = [];
+  };
+  const flushQuote = () => {
+    if (!quote.length) return;
+    out.push(`<blockquote>${quote.map(inline).join('<br>')}</blockquote>`);
+    quote = [];
+  };
+  const renderList = (node) =>
+    `<${node.tag}>${node.items
+      .map((item) => `<li>${inline(item.text)}${item.children.map(renderList).join('')}</li>`)
+      .join('')}</${node.tag}>`;
+  const flushList = () => {
+    if (!listRoots.length) return;
+    out.push(listRoots.map(renderList).join(''));
+    listRoots = [];
+    listStack = [];
+  };
+  const flushAll = () => {
+    flushParagraph();
+    flushQuote();
+    flushList();
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+      flushAll();
+      continue;
+    }
+
+    const token = trimmed.match(/^\u0000B(\d+)\u0000$/);
+    if (token) {
+      flushAll();
+      out.push(blocks[Number(token[1])] || '');
+      continue;
+    }
+
+    const next = (lines[i + 1] || '').trim();
+    if (trimmed.includes('|') && /^\|?[\s:|-]*-[\s:|-]*\|?$/.test(next)) {
+      flushAll();
+      const cells = (row) =>
+        row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+      const head = cells(trimmed);
+      const rows = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim().includes('|')) {
+        rows.push(cells(lines[i]));
+        i += 1;
+      }
+      i -= 1;
+      out.push(
+        `<table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead>` +
+          `<tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`
+      );
+      continue;
+    }
+
+    const heading = trimmed.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      flushAll();
+      const level = Math.min(heading[1].length + 2, 6);
+      out.push(`<h${level}>${inline(heading[2])}</h${level}>`);
+      continue;
+    }
+
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      flushAll();
+      out.push('<hr>');
+      continue;
+    }
+
+    if (/^>\s?/.test(trimmed)) {
+      flushParagraph();
+      flushList();
+      quote.push(trimmed.replace(/^>\s?/, ''));
+      continue;
+    }
+    flushQuote();
+
+    const item = raw.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+    if (item) {
+      flushParagraph();
+      const indent = Math.floor(item[1].replace(/\t/g, '  ').length / 2);
+      const tag = /\d/.test(item[2]) ? 'ol' : 'ul';
+      while (listStack.length && listStack[listStack.length - 1].indent > indent) listStack.pop();
+      let parent = listStack.length ? listStack[listStack.length - 1] : null;
+      if (parent && parent.indent === indent && parent.tag !== tag) {
+        listStack.pop();
+        parent = listStack.length ? listStack[listStack.length - 1] : null;
+      }
+      if (!parent || indent > parent.indent) {
+        const node = { tag, indent, items: [] };
+        if (parent) parent.items[parent.items.length - 1].children.push(node);
+        else listRoots.push(node);
+        listStack.push(node);
+        node.items.push({ text: item[3], children: [] });
+      } else {
+        parent.items.push({ text: item[3], children: [] });
+      }
+      continue;
+    }
+
+    flushList();
+    paragraph.push(trimmed);
+  }
+  flushAll();
+
+  return out.join('\n').replace(/\u0000B(\d+)\u0000/g, (_m, index) => blocks[Number(index)] || '');
+}
+
 function fmtTime(value) {
   if (!value) return '-';
   const d = new Date(value);
@@ -780,6 +924,22 @@ function renderDetail(profile, demand, card, ctx = {}) {
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--vscode-descriptionForeground); margin: 22px 0 8px; }
   section { border-top: 1px solid var(--vscode-panel-border); padding-top: 2px; }
   .body { white-space: pre-wrap; line-height: 1.65; }
+  .md { line-height: 1.7; font-size: 13px; }
+  .md > :first-child { margin-top: 0; }
+  .md p { margin: 8px 0; }
+  .md h3 { font-size: 15px; margin: 16px 0 6px; }
+  .md h4 { font-size: 14px; margin: 14px 0 6px; }
+  .md h5, .md h6 { font-size: 13px; margin: 12px 0 4px; }
+  .md ul, .md ol { margin: 6px 0; padding-left: 20px; }
+  .md li { margin: 4px 0; }
+  .md table { border-collapse: collapse; margin: 10px 0; font-size: 12px; display: block; overflow-x: auto; max-width: 100%; }
+  .md th, .md td { border: 1px solid var(--vscode-panel-border); padding: 4px 8px; text-align: left; vertical-align: top; }
+  .md th { background: var(--vscode-editorWidget-background, rgba(128, 128, 128, 0.12)); }
+  .md pre { background: var(--vscode-textCodeBlock-background); padding: 10px 12px; border-radius: 4px; overflow-x: auto; }
+  .md pre code { background: none; padding: 0; }
+  .md blockquote { margin: 8px 0; padding: 2px 12px; border-left: 3px solid var(--vscode-panel-border); color: var(--vscode-descriptionForeground); }
+  .md hr { border: none; border-top: 1px solid var(--vscode-panel-border); margin: 14px 0; }
+  .md a { color: var(--vscode-textLink-foreground); }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px 18px; margin: 12px 0 4px; }
   .kv { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; }
   .kv span { color: var(--vscode-descriptionForeground); }
@@ -877,7 +1037,7 @@ function renderDetail(profile, demand, card, ctx = {}) {
   ${section(
     'AI 分析',
     demand.ai_analysis_markdown && demand.ai_analysis_markdown.trim()
-      ? `<div class="body">${esc(demand.ai_analysis_markdown)}</div>`
+      ? `<div class="md">${mdToHtml(demand.ai_analysis_markdown)}</div>`
       : ''
   )}
   ${section('拟改造清单', changesHtml)}

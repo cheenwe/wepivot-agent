@@ -1,6 +1,6 @@
 {
   "name": "wepivot-agent",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "private": true,
   "description": "WePivot 任务代理：后台长轮询需求变更、分发任务卡片、以 MCP 方式接入 Trae / Cursor / WorkBuddy 等编辑器",
   "bin": {
