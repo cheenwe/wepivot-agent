@@ -84,11 +84,13 @@ function getRuntimePaths(profile) {
     dir,
     cursorFile: path.join(dir, 'cursor.json'),
     stateFile: path.join(dir, 'state.json'),
+    usageFile: path.join(dir, 'usage.json'),
     pidFile: path.join(dir, 'daemon.pid'),
     inboxDir: path.join(dir, 'inbox'),
     logsDir: path.join(dir, 'logs'),
     worktreesDir: path.join(dir, 'worktrees'),
     promptsDir: path.join(dir, 'prompts'),
+    autoDir: path.join(dir, 'auto'),
     attachmentsDir: path.join(dir, 'attachments')
   };
 }
@@ -100,6 +102,7 @@ function ensureRuntimeDirs(profile) {
   ensureDir(paths.logsDir);
   ensureDir(paths.worktreesDir);
   ensureDir(paths.promptsDir);
+  ensureDir(paths.autoDir);
   ensureDir(paths.attachmentsDir);
   return paths;
 }

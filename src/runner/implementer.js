@@ -10,6 +10,8 @@ const { runAgent, promptPath, downloadDemandAssets, renderAssets } = require('..
 const { getNodeId, generateRunId } = require('../daemon/scheduler');
 const { wrapUntrustedDemand, extractErrorSnippet, classifyFailure } = require('./executor');
 const { createWorktreeSandbox } = require('./worktree');
+const { validateImplementationOutput } = require('./contract');
+const { checkBudget, formatTokens } = require('../finops/tracker');
 
 const PUBLIC_FALLBACK = '本地开发与自测已完成，进入测试验证环节。';
 const MAX_TEST_DETAIL = 300;
@@ -98,7 +100,7 @@ ${demand.ai_analysis_markdown || '（平台未回传分析正文）'}
   "actual_hours": 2.5,
   "files_changed": ["相对路径"],
   "tests": [
-    { "name": "语法检查", "command": "实际执行的命令", "status": "pass", "detail": "关键输出" }
+    { "name": "语法检查", "command": "实际执行的命令", "passed": true, "status": "pass", "detail": "关键输出" }
   ]
 }
 \`\`\`
@@ -135,8 +137,24 @@ function writeImplementationPrompt(cfg, demand, cardFile, assets = []) {
   return { file, text };
 }
 
-/** 从 Agent 输出里解析实施说明与 JSON 结果 */
-function parseImplementationOutput(text) {
+/** 从 Agent 输出里解析实施说明与 JSON 结果（经 Zod ImplementationSchema 校验） */
+function parseImplementationOutput(text, { fallbackPassedTests = [] } = {}) {
+  const check = validateImplementationOutput(text, { fallbackPassedTests });
+  if (check.ok && check.data) {
+    return {
+      ok: true,
+      markdown: check.markdown,
+      hasJson: check.hasJson,
+      implementation_summary: check.data.implementation_summary,
+      public_note: check.data.public_note,
+      actual_hours: check.data.actual_hours,
+      files_changed: check.data.files_changed,
+      tests: check.data.tests,
+      issues: [],
+      errorSummary: ''
+    };
+  }
+  // 失败时仍尽量解析原始文本便于记录排查
   const raw = String(text || '');
   const blocks = [...raw.matchAll(/```json\s*([\s\S]*?)```/gi)];
   let meta = {};
@@ -147,29 +165,28 @@ function parseImplementationOutput(text) {
       meta = {};
     }
   }
-  let markdown = raw;
-  if (blocks.length) markdown = raw.replace(blocks[blocks.length - 1][0], '');
-  markdown = markdown.replace(/^\s*```(?:markdown|md)?\s*/i, '').replace(/```\s*$/i, '').trim();
-
   const tests = Array.isArray(meta.tests)
     ? meta.tests
         .filter((item) => item && (item.command || item.name))
         .map((item) => ({
           name: String(item.name || item.command),
           command: String(item.command || ''),
-          status: String(item.status || '').toLowerCase() === 'pass' ? 'pass' : 'fail',
+          status: item.passed === true || String(item.status || '').toLowerCase() === 'pass' ? 'pass' : 'fail',
+          passed: item.passed === true || String(item.status || '').toLowerCase() === 'pass',
           detail: String(item.detail || '').slice(0, MAX_TEST_DETAIL)
         }))
     : [];
-
   return {
-    markdown,
-    hasJson: blocks.length > 0,
+    ok: false,
+    markdown: check.markdown,
+    hasJson: check.hasJson,
     implementation_summary: String(meta.implementation_summary || '').trim(),
     public_note: String(meta.public_note || '').trim(),
     actual_hours: Number(meta.actual_hours) || undefined,
     files_changed: Array.isArray(meta.files_changed) ? meta.files_changed.map(String) : [],
-    tests
+    tests,
+    issues: check.issues || [],
+    errorSummary: check.errorSummary || ''
   };
 }
 
@@ -288,6 +305,19 @@ async function implementDemand(
   if (!force && !impl.enabled) return { ok: false, reason: 'disabled' };
   if (!impl.command) return { ok: false, reason: 'no_command' };
 
+  if (!force) {
+    const budget = checkBudget(cfg.name, cfg);
+    if (!budget.allowed) {
+      log(`[BUDGET_EXCEEDED] #${demand.id} ${budget.reason}`);
+      return {
+        ok: false,
+        reason: 'budget_exceeded',
+        failure_category: 'BUDGET_EXCEEDED',
+        budget
+      };
+    }
+  }
+
   const key = String(demand.id);
   const entry = state.queue[key] || (state.queue[key] = {});
   const attempts = ((entry.impl && entry.impl.attempts) || 0) + 1;
@@ -393,7 +423,9 @@ async function implementDemand(
       overrideModel: activeModel,
       runId
     });
-    let parsed = parseImplementationOutput(result.output);
+    let totalInputTokens = (result.usage && result.usage.input_tokens) || 0;
+    let totalOutputTokens = (result.usage && result.usage.output_tokens) || 0;
+    let latestOutput = result.output;
     const usedModel = result.model || activeModel || 'default';
 
     // 执行本地验证命令 + 最多 2 轮内循环自愈（不释放锁）
@@ -423,14 +455,28 @@ async function implementDemand(
         overrideModel: activeModel,
         runId
       });
+      totalInputTokens += (repairResult.usage && repairResult.usage.input_tokens) || 0;
+      totalOutputTokens += (repairResult.usage && repairResult.usage.output_tokens) || 0;
       result = repairResult;
-      const repairParsed = parseImplementationOutput(repairResult.output);
-      if (repairParsed.hasJson && repairParsed.implementation_summary.length >= 30) {
-        parsed = repairParsed;
+      const repairParsedProbe = parseImplementationOutput(repairResult.output);
+      if (repairParsedProbe.hasJson && repairParsedProbe.implementation_summary.length >= 30) {
+        latestOutput = repairResult.output;
       }
 
       verify = runVerifyCommands(impl.verify_commands, workDir);
       verifyFailed = verify.filter((item) => item.status !== 'pass');
+    }
+
+    const parsed = parseImplementationOutput(latestOutput, {
+      fallbackPassedTests: verifyFailed.length === 0 ? verify : []
+    });
+
+    if (cfg.max_tokens_per_task > 0 && totalInputTokens + totalOutputTokens > cfg.max_tokens_per_task) {
+      log(
+        `#${demand.id} 单任务 Token 消耗 ${formatTokens(totalInputTokens + totalOutputTokens)} 超过设定上限 ${formatTokens(
+          cfg.max_tokens_per_task
+        )}`
+      );
     }
 
     const after = gitChangedFiles(workDir);
@@ -468,6 +514,9 @@ async function implementDemand(
 
     if (!parsed.hasJson) {
       problems.push('缺少 JSON 结果块');
+      if (!failureCategory) failureCategory = 'CONTRACT_INVALID';
+    } else if (!parsed.ok) {
+      problems.push(`输出契约校验失败：${parsed.errorSummary.replace(/\n/g, '；')}`);
       if (!failureCategory) failureCategory = 'CONTRACT_INVALID';
     }
     if (parsed.implementation_summary.length < 30) {
@@ -509,6 +558,8 @@ async function implementDemand(
         attempts,
         run_id: runId,
         model: usedModel,
+        input_tokens: totalInputTokens,
+        output_tokens: totalOutputTokens,
         log: result.logFile,
         at: at()
       };
@@ -523,6 +574,8 @@ async function implementDemand(
         attempt: attempts,
         model: usedModel,
         duration_ms: Date.now() - startedMs,
+        input_tokens: totalInputTokens,
+        output_tokens: totalOutputTokens,
         failure_category: category,
         error_snippet: snippet || problems.join('；'),
         started_at: startedIso,
@@ -537,6 +590,8 @@ async function implementDemand(
         problems,
         repairs: repairRound,
         run_id: runId,
+        input_tokens: totalInputTokens,
+        output_tokens: totalOutputTokens,
         log: result.logFile
       };
     }
@@ -590,6 +645,8 @@ async function implementDemand(
         attempts,
         run_id: runId,
         model: usedModel,
+        input_tokens: totalInputTokens,
+        output_tokens: totalOutputTokens,
         log: result.logFile,
         at: at()
       };
@@ -603,6 +660,8 @@ async function implementDemand(
         attempt: attempts,
         model: usedModel,
         duration_ms: Date.now() - startedMs,
+        input_tokens: totalInputTokens,
+        output_tokens: totalOutputTokens,
         failure_category: 'MODEL_API_ERROR',
         error_snippet: extractErrorSnippet(err.message, 30, 2048),
         started_at: startedIso,
@@ -621,6 +680,8 @@ async function implementDemand(
       repairs: repairRound,
       run_id: runId,
       model: usedModel,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
       branch: sandbox.branch || '',
       pushed: gitOutcome.pushed || false,
       finished_at: finishedIso,
@@ -640,6 +701,8 @@ async function implementDemand(
       attempt: attempts,
       model: usedModel,
       duration_ms: Date.now() - startedMs,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
       started_at: startedIso,
       finished_at: finishedIso
     });
@@ -647,13 +710,15 @@ async function implementDemand(
     log(
       `#${demand.id} 自动实施已完成（改动 ${fileCount} 个文件，${totalTests} 项校验通过${
         repairRound ? `，自愈 ${repairRound} 轮` : ''
-      }，实际 ${parsed.actual_hours || '-'}h）`
+      }，实际 ${parsed.actual_hours || '-'}h，Token ${formatTokens(totalInputTokens + totalOutputTokens)}）`
     );
     return {
       ok: true,
       run_id: runId,
       branch: sandbox.branch || '',
       repairs: repairRound,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
       log: result.logFile,
       files: fileCount,
       tests: totalTests

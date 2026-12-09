@@ -195,16 +195,43 @@ async function fetchStatus(profile) {
   return res.data;
 }
 
+function formatTokensShort(n) {
+  const num = Math.max(0, Math.round(Number(n) || 0));
+  if (num >= 1000000) return `${(num / 1000000).toFixed(2)}M`;
+  if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+  return String(num);
+}
+
+function formatDurationShort(ms) {
+  const val = Math.max(0, Math.round(Number(ms) || 0));
+  if (!val) return '0s';
+  const sec = Math.round(val / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${min}m${rem ? `${rem}s` : ''}`;
+}
+
 async function updateBadge() {
   if (!tasksViewRef) return;
   const res = await runJson(['status', '--all', '--json']);
   const list = Array.isArray(res.data) ? res.data : [];
   const pending = list.reduce((sum, item) => sum + (item.queue_pending || 0), 0);
   const autoOn = list.filter((item) => item.auto_analysis && item.auto_analysis.enabled).length;
+  const activeProfile = resolveProfile();
+  const activeItem = list.find((item) => item.profile === activeProfile) || list[0];
+  const finops = activeItem && activeItem.finops ? activeItem.finops : null;
   tasksViewRef.badge = pending
     ? { value: pending, tooltip: `${pending} 个待处理任务` }
     : undefined;
-  tasksViewRef.description = autoOn ? `自动分析已开（${autoOn}）` : '';
+  const parts = [];
+  if (finops) {
+    parts.push(`今日 ${formatTokensShort(finops.total_tokens)} tok`);
+    if (finops.avg_duration_ms > 0) parts.push(`均耗 ${formatDurationShort(finops.avg_duration_ms)}`);
+    if (finops.budget_exceeded) parts.push('预算熔断');
+  }
+  if (autoOn) parts.push(`自动分析(${autoOn})`);
+  tasksViewRef.description = parts.join(' · ');
 }
 
 async function refreshStatus() {
@@ -226,18 +253,33 @@ async function refreshStatus() {
   const heartbeatAgeMin = heartbeatAt ? Math.round((Date.now() - heartbeatAt) / 60000) : -1;
   // daemon 声称在跑、但心跳已经落后，说明卡住或断网了，要显性提示
   const stale = data.daemon_running && (heartbeatAgeMin < 0 || heartbeatAgeMin > 5);
-  statusItem.text = `${stale ? '$(warning)' : running} WePivot ${profile} · ${data.queue_pending ?? 0}${
-    stale ? ` · 心跳 ${heartbeatAgeMin < 0 ? '无' : `${heartbeatAgeMin} 分钟前`}` : ''
+  const finops = data.finops || {};
+  const budgetExceeded = Boolean(finops.budget_exceeded);
+  statusItem.text = `${stale || budgetExceeded ? '$(warning)' : running} WePivot ${profile} · ${data.queue_pending ?? 0}${
+    budgetExceeded
+      ? ' · BUDGET_EXCEEDED'
+      : stale
+        ? ` · 心跳 ${heartbeatAgeMin < 0 ? '无' : `${heartbeatAgeMin} 分钟前`}`
+        : finops.total_tokens
+          ? ` · ${formatTokensShort(finops.total_tokens)} tok`
+          : ''
   }`;
   statusItem.tooltip = [
     `连接：${profile}${data.label ? `（${data.label}）` : ''}`,
     `项目：${data.project_uuid || '-'}`,
     `daemon：${data.daemon_running ? `运行中 pid=${data.pid}` : '未运行'}`,
     `游标：${data.cursor}  |  待处理：${data.queue_pending ?? 0}`,
+    `今日 Token：${formatTokensShort(finops.total_tokens || 0)}（输入 ${formatTokensShort(
+      finops.input_tokens || 0
+    )} / 输出 ${formatTokensShort(finops.output_tokens || 0)}，共 ${finops.runs || 0} 次）`,
+    `今日均耗：${formatDurationShort(finops.avg_duration_ms || 0)}  |  预算状态：${finops.budget_status || '未限额'}`,
+    budgetExceeded && finops.budget_reason ? `熔断原因：${finops.budget_reason}` : '',
     `心跳：${data.heartbeat_at || '-'}${stale ? '（已落后，请检查日志）' : ''}`,
     `自动分析：${data.auto_analysis && data.auto_analysis.enabled ? '已开启' : '未开启'}`,
     '点击查看任务队列'
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
   statusItem.command = 'wepivot.showQueue';
   await updateBadge();
 }
@@ -678,6 +720,31 @@ function profileNode(profile) {
   return node;
 }
 
+function finopsSummaryNode(profileItem) {
+  const f = (profileItem && profileItem.finops) || {};
+  const exceeded = Boolean(f.budget_exceeded);
+  const label = exceeded
+    ? `预算熔断 · 今日 ${formatTokensShort(f.total_tokens || 0)} tok`
+    : `今日 Token ${formatTokensShort(f.total_tokens || 0)} · 均耗 ${formatDurationShort(f.avg_duration_ms || 0)}`;
+  const node = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
+  node.kind = 'finops';
+  node.description = exceeded ? 'BUDGET_EXCEEDED' : `${f.runs || 0} 次运行 · ${f.budget_status || '未限额'}`;
+  node.iconPath = new vscode.ThemeIcon(
+    exceeded ? 'warning' : 'graph',
+    exceeded ? new vscode.ThemeColor('editorWarning.foreground') : undefined
+  );
+  node.tooltip = [
+    `连接：${profileItem.profile}`,
+    `今日 Token：${f.total_tokens || 0}（输入 ${f.input_tokens || 0} / 输出 ${f.output_tokens || 0}）`,
+    `今日总耗时：${formatDurationShort(f.duration_ms || 0)}｜平均单次：${formatDurationShort(f.avg_duration_ms || 0)}`,
+    `运行统计：共 ${f.runs || 0} 次（成功 ${f.succeeded || 0} / 失败 ${f.failed || 0}）`,
+    `预估费用：$${Number(f.estimated_cost_usd || 0).toFixed(4)}`,
+    `预算状态：${f.budget_status || '未限额'}${f.budget_reason ? `\n${f.budget_reason}` : ''}`
+  ].join('\n');
+  node.command = { command: 'wepivot.openMonitor', title: '打开 AI 研发监控台' };
+  return node;
+}
+
 class TaskTreeProvider {
   constructor() {
     this._emitter = new vscode.EventEmitter();
@@ -693,8 +760,14 @@ class TaskTreeProvider {
       const res = await runJson(['status', '--all', '--json']);
       const profiles = Array.isArray(res.data) ? res.data : [];
       if (!profiles.length) return [];
-      if (profiles.length === 1) return this.stageChildren(profiles[0].profile);
-      return profiles.map(profileNode);
+      const activeProfile = resolveProfile();
+      const target = profiles.find((p) => p.profile === activeProfile) || profiles[0];
+      const summary = target ? [finopsSummaryNode(target)] : [];
+      if (profiles.length === 1) {
+        const stages = await this.stageChildren(profiles[0].profile);
+        return [...summary, ...stages];
+      }
+      return [...summary, ...profiles.map(profileNode)];
     }
     if (node.kind === 'profile') return this.stageChildren(node.profile);
     if (node.kind === 'stage') return node.items.map((item) => taskNode(node.profile, item));

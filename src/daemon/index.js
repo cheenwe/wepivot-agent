@@ -15,7 +15,8 @@ const { ensureRules } = require('../rules');
 const { analyzeDemand, killAgentProcesses } = require('../auto');
 const { implementDemand } = require('../runner/implementer');
 const { sendAlert } = require('../alerts');
-const { getGlobalSemaphore, getNodeId, ensureRuntimeDirs } = require('./scheduler');
+const { getGlobalSemaphore, getNodeId, generateRunId, ensureRuntimeDirs } = require('./scheduler');
+const { checkBudget } = require('../finops/tracker');
 
 function stamp() {
   const d = new Date();
@@ -77,8 +78,53 @@ function createProfileWorker(cfg, semaphore) {
   const state = loadState(cfg.name);
   const autoPending = new Set();
   const implPending = new Set();
+  const budgetReportedToday = new Set();
   let lastRulesAt = 0;
   let lastSyncAt = 0;
+
+  const checkBudgetOrTrip = async (demandId, stage) => {
+    const budget = checkBudget(cfg.name, cfg);
+    if (budget.allowed) return true;
+
+    log(`[BUDGET_EXCEEDED] #${demandId} ${budget.reason}，暂停自动认领`);
+    sendAlert(cfg, {
+      level: 'warning',
+      title: `BUDGET_EXCEEDED：连接「${cfg.name}」已触发每日预算熔断`,
+      message: budget.reason,
+      demand_id: Number(demandId),
+      key: `budget_exceeded:${cfg.name}:${budget.date}`
+    });
+
+    const dedupeKey = `${budget.date}:${stage}:${demandId}`;
+    if (!budgetReportedToday.has(dedupeKey)) {
+      budgetReportedToday.add(dedupeKey);
+      try {
+        await api.reportRun({
+          run_id: generateRunId(),
+          project_uuid: cfg.project_uuid || '',
+          demand_id: Number(demandId),
+          node_id: getNodeId(),
+          stage: stage === 'implementation' ? 'implementation' : 'analysis',
+          status: 'needs_intervention',
+          attempt: 1,
+          model:
+            (stage === 'implementation'
+              ? cfg.auto_implementation && cfg.auto_implementation.model
+              : cfg.auto_analysis && cfg.auto_analysis.model) || 'default',
+          duration_ms: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          failure_category: 'BUDGET_EXCEEDED',
+          error_snippet: budget.reason,
+          started_at: new Date().toISOString(),
+          finished_at: new Date().toISOString()
+        });
+      } catch (_err) {
+        /* 上报失败不影响熔断拦截 */
+      }
+    }
+    return false;
+  };
 
   const scheduleAuto = (demandId, cardFile, { overrideModel = '', force = false } = {}) => {
     if (!force && (!cfg.auto_analysis || !cfg.auto_analysis.enabled)) return;
@@ -94,6 +140,7 @@ function createProfileWorker(cfg, semaphore) {
     semaphore
       .run(async () => {
         try {
+          if (!force && !(await checkBudgetOrTrip(demandId, 'analysis'))) return;
           const demand = await api.getDemand(demandId);
           if (!demand) return;
           if (!force && !['pending_analysis', 'rejected'].includes(String(demand.ai_stage))) return;
@@ -157,6 +204,7 @@ function createProfileWorker(cfg, semaphore) {
     semaphore
       .run(async () => {
         try {
+          if (!force && !(await checkBudgetOrTrip(demandId, 'implementation'))) return;
           const demand = await api.getDemand(demandId);
           if (!demand) return;
           const stage = String(demand.ai_stage);

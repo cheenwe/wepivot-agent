@@ -31,6 +31,7 @@ const { runDaemons } = require('./daemon');
 const { analyzeDemand } = require('./auto');
 const { implementDemand } = require('./implement');
 const { readAlerts, alertsFile } = require('./alerts');
+const { checkBudget, formatTokens, formatDurationMs } = require('./finops/tracker');
 
 const BIN = path.resolve(__dirname, '..', 'bin', 'wepivot.js');
 const TEMPLATE_RULES = path.resolve(__dirname, '..', 'templates', 'agent-rules.md');
@@ -252,12 +253,27 @@ async function cmdInit(flags) {
 }
 
 async function cmdConfig(flags) {
-  if (flags['max-concurrent'] || flags.editor) {
+  if (
+    flags['max-concurrent'] ||
+    flags.editor ||
+    flags['daily-max-tokens'] !== undefined ||
+    flags['daily-budget-usd'] !== undefined
+  ) {
     const g = loadGlobalConfig();
     if (flags['max-concurrent']) g.max_concurrent_agents = Math.max(Number(flags['max-concurrent']) || 3, 1);
     if (flags.editor) g.editor = String(flags.editor);
+    if (flags['daily-max-tokens'] !== undefined) g.daily_max_tokens = Math.max(Number(flags['daily-max-tokens']) || 0, 0);
+    if (flags['daily-budget-usd'] !== undefined) g.daily_budget_usd = Math.max(Number(flags['daily-budget-usd']) || 0, 0);
     const saved = saveGlobalConfig(g);
     console.log(JSON.stringify({ config_path: CONFIG_PATH, ...saved }, null, 2));
+    return;
+  }
+  if (flags['max-tokens-per-task'] !== undefined) {
+    const raw = loadRaw();
+    const cfg = loadCfg(flags);
+    raw.profiles[cfg.name].max_tokens_per_task = Math.max(Number(flags['max-tokens-per-task']) || 0, 0);
+    saveRaw(raw);
+    console.log(JSON.stringify({ profile: cfg.name, max_tokens_per_task: raw.profiles[cfg.name].max_tokens_per_task }, null, 2));
     return;
   }
   ensureMigrated();
@@ -562,12 +578,37 @@ function cmdAlerts(flags) {
   }
 }
 
+function buildFinopsSnapshot(profileName) {
+  const budget = checkBudget(profileName);
+  const today = budget.today || {};
+  return {
+    date: budget.date,
+    input_tokens: today.input_tokens || 0,
+    output_tokens: today.output_tokens || 0,
+    total_tokens: today.total_tokens || 0,
+    estimated_cost_usd: today.estimated_cost_usd || 0,
+    duration_ms: today.duration_ms || 0,
+    avg_duration_ms: today.avg_duration_ms || 0,
+    runs: today.runs || 0,
+    succeeded: today.succeeded || 0,
+    failed: today.failed || 0,
+    models: today.models || {},
+    budget_exceeded: budget.exceeded,
+    budget_code: budget.code,
+    budget_status: budget.status_label,
+    budget_reason: budget.reason || '',
+    limits: budget.limits
+  };
+}
+
 function cmdStatus(flags) {
   if (flags.all || flags.json) {
     const profiles = listProfiles();
+    const raw = loadRaw();
     const payload = profiles.map((item) => {
       const state = loadState(item.name);
       const pid = readPid(item.name);
+      const finops = buildFinopsSnapshot(item.name);
       return {
         profile: item.name,
         label: item.label,
@@ -583,16 +624,25 @@ function cmdStatus(flags) {
         queue_pending: Object.values(state.queue || {}).filter((q) => !q.acked).length,
         queue_total: Object.keys(state.queue || {}).length,
         stats: state.stats,
-        auto_analysis: (loadRaw().profiles[item.name] || {}).auto_analysis || {},
+        finops,
+        auto_analysis: (raw.profiles[item.name] || {}).auto_analysis || {},
         inbox_dir: item.inbox_dir
       };
     });
     if (flags.json) {
       console.log(JSON.stringify(flags.all ? payload : payload.find((p) => p.profile === loadCfg(flags).name), null, 2));
     } else {
+      console.log(
+        `${'状态'.padEnd(3)} ${'连接'.padEnd(14)} ${'游标'.padEnd(6)} ${'待处理'.padEnd(6)} ${'今日 Token'.padEnd(11)} ${'今日耗时'.padEnd(9)} ${'预算状态'.padEnd(16)} 心跳`
+      );
       for (const item of payload) {
+        const f = item.finops || {};
         console.log(
-          `${item.daemon_running ? '●' : '○'} ${item.profile.padEnd(14)} 游标 ${String(item.cursor).padEnd(6)} 待处理 ${item.queue_pending}  心跳 ${item.heartbeat_at || '-'}`
+          `${item.daemon_running ? '●' : '○'}   ${item.profile.padEnd(14)} ${String(item.cursor).padEnd(6)} ${String(
+            item.queue_pending
+          ).padEnd(6)} ${formatTokens(f.total_tokens || 0).padEnd(11)} ${formatDurationMs(
+            f.duration_ms || 0
+          ).padEnd(9)} ${String(f.budget_status || '未限额').padEnd(16)} ${item.heartbeat_at || '-'}`
         );
       }
     }
@@ -603,6 +653,7 @@ function cmdStatus(flags) {
   const state = loadState(cfg.name);
   const pid = readPid(cfg.name);
   const items = Object.values(state.queue || {});
+  const finops = buildFinopsSnapshot(cfg.name);
   console.log('WePivot 本地状态');
   console.log(`  连接：${cfg.name}（${cfg.label}）`);
   console.log(`  域名：${cfg.domain || '（未配置）'}`);
@@ -613,6 +664,17 @@ function cmdStatus(flags) {
   console.log(`  最近扫描：${state.last_sync_at || '-'}`);
   console.log(`  心跳：${state.heartbeat_at || '-'}`);
   console.log(`  队列：${items.filter((item) => !item.acked).length} 待处理 / ${items.length} 总计`);
+  console.log(
+    `  今日 Token：${formatTokens(finops.total_tokens)}（输入 ${formatTokens(finops.input_tokens)} / 输出 ${formatTokens(
+      finops.output_tokens
+    )}，共 ${finops.runs} 次）`
+  );
+  console.log(
+    `  今日耗时：${formatDurationMs(finops.duration_ms)}（平均单次 ${formatDurationMs(finops.avg_duration_ms)}）`
+  );
+  console.log(
+    `  预算状态：${finops.budget_status}${finops.budget_reason ? ` — ${finops.budget_reason}` : ''}`
+  );
   console.log(`  自动分析：${cfg.auto_analysis && cfg.auto_analysis.enabled ? '已开启' : '未开启'}`);
   console.log(
     `  自动实施：${cfg.auto_implementation && cfg.auto_implementation.enabled ? '已开启' : '未开启'}${

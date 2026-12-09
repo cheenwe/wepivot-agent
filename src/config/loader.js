@@ -49,6 +49,8 @@ const AUTO_IMPL_DEFAULTS = {
 const SHARED_DEFAULTS = {
   default_profile: '',
   max_concurrent_agents: 3,
+  daily_max_tokens: 0,
+  daily_budget_usd: 0,
   editor: '',
   poll: { wait_seconds: 20, idle_backoff_ms: 1000, max_backoff_ms: 60000 },
   sync_interval_ms: 5 * 60 * 1000,
@@ -105,6 +107,7 @@ function newProfile(name, seed = {}) {
     project_uuid: seed.project_uuid || '',
     workspace: workspace ? expandHome(workspace) : '',
     base_branch: seed.base_branch || '',
+    max_tokens_per_task: Number(seed.max_tokens_per_task) > 0 ? Number(seed.max_tokens_per_task) : 0,
     inbox_dir: seed.inbox_dir ? expandHome(seed.inbox_dir) : defaultInbox,
     dispatch: deepMerge({ command: '', open_editor: '' }, seed.dispatch || {}),
     auto_analysis: deepMerge(AUTO_DEFAULTS, seed.auto_analysis || {}),
@@ -144,6 +147,8 @@ function loadGlobalConfig() {
   const merged = deepMerge(SHARED_DEFAULTS, {
     default_profile: raw.default_profile,
     max_concurrent_agents: Number(raw.max_concurrent_agents) > 0 ? Number(raw.max_concurrent_agents) : 3,
+    daily_max_tokens: Number(raw.daily_max_tokens) > 0 ? Number(raw.daily_max_tokens) : 0,
+    daily_budget_usd: Number(raw.daily_budget_usd) > 0 ? Number(raw.daily_budget_usd) : 0,
     editor: raw.editor,
     poll: raw.poll,
     sync_interval_ms: raw.sync_interval_ms,
@@ -157,6 +162,8 @@ function saveGlobalConfig(globalCfg) {
   const clean = {
     default_profile: globalCfg.default_profile || '',
     max_concurrent_agents: Number(globalCfg.max_concurrent_agents) > 0 ? Number(globalCfg.max_concurrent_agents) : 3,
+    daily_max_tokens: Number(globalCfg.daily_max_tokens) > 0 ? Number(globalCfg.daily_max_tokens) : 0,
+    daily_budget_usd: Number(globalCfg.daily_budget_usd) > 0 ? Number(globalCfg.daily_budget_usd) : 0,
     editor: globalCfg.editor || '',
     poll: globalCfg.poll || SHARED_DEFAULTS.poll,
     sync_interval_ms: globalCfg.sync_interval_ms || SHARED_DEFAULTS.sync_interval_ms,
@@ -338,6 +345,8 @@ function loadConfig({ profile, workspace } = {}) {
   let cfg = deepMerge(
     {
       max_concurrent_agents: raw.max_concurrent_agents,
+      daily_max_tokens: raw.daily_max_tokens,
+      daily_budget_usd: raw.daily_budget_usd,
       editor: raw.editor,
       poll: raw.poll,
       sync_interval_ms: raw.sync_interval_ms,

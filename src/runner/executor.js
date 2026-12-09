@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { ensureDir } = require('../config/loader');
 const { getRuntimePaths } = require('../daemon/scheduler');
+const { extractTokenUsage, recordUsage } = require('../finops/tracker');
 
 const activeChildren = new Set();
 
@@ -219,7 +220,8 @@ function executeAgentCli(cfg, {
   timeoutMinutes = 20,
   logPrefix = 'auto',
   overrideModel = '',
-  runId = ''
+  runId = '',
+  stage = ''
 }) {
   const spec = buildSafeSpawnSpec(command, { promptFile, overrideModel });
   const logFile = runtimeLogPath(cfg, demandId, logPrefix);
@@ -271,13 +273,32 @@ function executeAgentCli(cfg, {
         output = '';
       }
       if (extraErr) output = `${output}\n${extraErr}`.trim();
+      const durationMs = Date.now() - startedAt;
+      const usage = extractTokenUsage(output, content);
+      try {
+        if (cfg && cfg.name) {
+          recordUsage(cfg.name, {
+            model: spec.model,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            estimated: usage.estimated,
+            duration_ms: durationMs,
+            succeeded: code === 0 && !timedOut,
+            stage: stage || (String(logPrefix).startsWith('implement') ? 'implementation' : 'analysis'),
+            demand_id: demandId || null
+          });
+        }
+      } catch (_err) {
+        /* FinOps 记账失败不影响主流程 */
+      }
       resolve({
         code,
         timedOut,
         output,
         logFile,
         model: spec.model,
-        durationMs: Date.now() - startedAt
+        durationMs,
+        usage
       });
     };
 
@@ -301,6 +322,7 @@ function classifyFailure({ timedOut = false, code = 0, output = '', reason = '' 
   if (timedOut) return 'CLI_TIMEOUT';
   const r = String(reason || '').toLowerCase();
   const out = String(output || '');
+  if (r.includes('budget_exceeded') || r.includes('预算熔断')) return 'BUDGET_EXCEEDED';
   if (r.includes('verify')) return 'VERIFY_FAILED';
   if (r.includes('no_code_change') || r.includes('未检测到代码改动')) return 'NO_CODE_CHANGE';
   if (

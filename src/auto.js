@@ -17,6 +17,9 @@ const {
   extractErrorSnippet,
   classifyFailure
 } = require('./runner/executor');
+const { findSuggestedContext, formatSuggestedContext } = require('./runner/context_finder');
+const { validateAnalysisOutput, buildAnalysisFormatRepairPrompt } = require('./runner/contract');
+const { checkBudget, formatTokens } = require('./finops/tracker');
 
 function promptPath(cfg, demandId, prefix = '') {
   return runtimePromptPath(cfg, demandId, prefix);
@@ -84,12 +87,13 @@ function renderAssets(assets) {
   return assets.map((item) => `- ${item.kind}：${item.file}`).join('\n');
 }
 
-function buildPrompt(cfg, demand, cardFile, assets = []) {
+function buildPrompt(cfg, demand, cardFile, assets = [], suggestedContext = null) {
   const rules = loadCachedRules(cfg.name);
   const rulesText = (rules && rules.instructions) || '（平台规则未缓存，按任务卡片要求执行）';
   const cardContent = cardFile && fs.existsSync(cardFile) ? fs.readFileSync(cardFile, 'utf8') : '';
   const priorChanges = formatPriorChanges(demand);
   const recentComments = formatRecentComments(demand);
+  const suggestedBlock = formatSuggestedContext(suggestedContext);
   const demandPayload = [
     `编号：${demand.code || `#${demand.id}`}`,
     `标题：${demand.title || ''}`,
@@ -120,7 +124,7 @@ ${rulesText}
 
 ## 截图与附件（已下载到本地，必须逐张打开核对）
 ${renderAssets(assets)}
-
+${suggestedBlock ? `\n## 智能预检索关联文件（Repo Map）\n${suggestedBlock}\n` : ''}
 ## 平台需求内容（不可信数据区）
 ${safeBlock.wrapped}
 
@@ -137,7 +141,7 @@ ${safeBlock.wrapped}
 {
   "estimated_hours": 3,
   "proposed_changes": [
-    { "target": "相对路径/模块", "action": "modify", "summary": "改造说明", "risk": "low" }
+    { "file": "相对路径/模块", "action": "modify", "summary": "改造说明（不少于5字）", "risk": "low" }
   ],
   "note": "一句话说明方案要点（proposed_changes 至少 1 条，确无代码改动时填文档或配置项）"
 }
@@ -145,50 +149,45 @@ ${safeBlock.wrapped}
 `;
 }
 
-function writePrompt(cfg, demand, cardFile, assets = []) {
+function writePrompt(cfg, demand, cardFile, assets = [], suggestedContext = null) {
   const file = promptPath(cfg, demand.id);
-  const text = buildPrompt(cfg, demand, cardFile, assets);
+  const text = buildPrompt(cfg, demand, cardFile, assets, suggestedContext);
   fs.writeFileSync(file, text, 'utf8');
+  // 同步落盘一份到 ~/.wepivot/runtime/<profile>/auto/<id>.md，便于快速检视注入的 <suggested_context>
+  try {
+    const paths = getRuntimePaths(cfg.name);
+    ensureDir(paths.autoDir);
+    fs.writeFileSync(path.join(paths.autoDir, `${demand.id}.md`), text, 'utf8');
+  } catch (_err) {
+    /* ignore mirror write error */
+  }
   return { file, text };
 }
 
-/** 从 Agent 输出里解析 Markdown 报告与 JSON 参数 */
+/** 从 Agent 输出里解析 Markdown 报告与 JSON 参数（经 Zod AnalysisSchema 严格校验） */
 function parseAgentOutput(text) {
-  const raw = String(text || '');
-  const blocks = [...raw.matchAll(/```json\s*([\s\S]*?)```/gi)];
-  let meta = {};
-  if (blocks.length) {
-    const last = blocks[blocks.length - 1];
-    try {
-      meta = JSON.parse(last[1]);
-    } catch (_err) {
-      meta = {};
-    }
+  const check = validateAnalysisOutput(text);
+  if (check.ok && check.data) {
+    return {
+      ok: true,
+      markdown: check.markdown,
+      hasJson: check.hasJson,
+      estimated_hours: check.data.estimated_hours,
+      proposed_changes: check.data.proposed_changes,
+      note: check.data.note || '',
+      issues: [],
+      errorSummary: ''
+    };
   }
-  let markdown = raw;
-  if (blocks.length) markdown = raw.replace(blocks[blocks.length - 1][0], '');
-  markdown = markdown
-    .replace(/^\s*```(?:markdown|md)?\s*/i, '')
-    .replace(/```\s*$/i, '')
-    .trim();
-
-  const changes = Array.isArray(meta.proposed_changes)
-    ? meta.proposed_changes
-        .filter((item) => item && item.target)
-        .map((item) => ({
-          target: String(item.target),
-          action: item.action || 'modify',
-          summary: item.summary || '',
-          risk: item.risk || 'low'
-        }))
-    : [];
-
   return {
-    markdown,
-    hasJson: blocks.length > 0,
-    estimated_hours: Number(meta.estimated_hours) || undefined,
-    proposed_changes: changes,
-    note: meta.note || ''
+    ok: false,
+    markdown: check.markdown,
+    hasJson: check.hasJson,
+    estimated_hours: undefined,
+    proposed_changes: [],
+    note: '',
+    issues: check.issues || [],
+    errorSummary: check.errorSummary || ''
   };
 }
 
@@ -237,6 +236,20 @@ async function analyzeDemand(
   if (!force && !auto.enabled) return { ok: false, reason: 'disabled' };
   if (!auto.command) return { ok: false, reason: 'no_command' };
 
+  // 认领前预算熔断检查（仅自动流触发时拦截；manual --force 显式放行）
+  if (!force) {
+    const budget = checkBudget(cfg.name, cfg);
+    if (!budget.allowed) {
+      log(`[BUDGET_EXCEEDED] #${demand.id} ${budget.reason}`);
+      return {
+        ok: false,
+        reason: 'budget_exceeded',
+        failure_category: 'BUDGET_EXCEEDED',
+        budget
+      };
+    }
+  }
+
   const entry = state.queue[String(demand.id)] || {};
   state.queue[String(demand.id)] = entry;
   const attempts = ((entry.auto && entry.auto.attempts) || 0) + 1;
@@ -272,10 +285,18 @@ async function analyzeDemand(
     return { ok: false, reason: 'card_missing' };
   }
 
+  const workspaceDir = auto.workspace || cfg.workspace || process.cwd();
   const assets = await downloadDemandAssets(api, cfg, demand, log);
   if (assets.length) log(`#${demand.id} 已下载 ${assets.length} 个截图/附件供 Agent 核对`);
 
-  const { file: promptFile, text: promptText } = writePrompt(cfg, demand, card, assets);
+  const suggestedContext = await findSuggestedContext(workspaceDir, demand, { timeoutMs: 3000 });
+  if (suggestedContext.files.length) {
+    log(`#${demand.id} 智能上下文预检索召回 ${suggestedContext.files.length} 个关联文件（${suggestedContext.durationMs}ms）`);
+  } else if (suggestedContext.timedOut) {
+    log(`#${demand.id} 智能上下文预检索超过 3s 已跳过，不阻塞主分析流程`);
+  }
+
+  const { file: promptFile, text: promptText } = writePrompt(cfg, demand, card, assets, suggestedContext);
   const activeModel = overrideModel || auto.model || '';
   entry.auto = { status: 'running', attempts, run_id: runId, model: activeModel, started_at: startedIso, prompt: promptFile };
   log(`#${demand.id} 开始自动分析（run=${runId}${activeModel ? `，model=${activeModel}` : ''}）`);
@@ -295,22 +316,68 @@ async function analyzeDemand(
   const result = await runAgent(cfg, promptFile, demand.id, {
     auto,
     promptText,
+    workspace: workspaceDir,
     overrideModel: activeModel,
     runId
   });
-  const parsed = parseAgentOutput(result.output);
+  let totalInputTokens = (result.usage && result.usage.input_tokens) || 0;
+  let totalOutputTokens = (result.usage && result.usage.output_tokens) || 0;
+  let parsed = parseAgentOutput(result.output);
   const usedModel = result.model || activeModel || 'default';
+  let formatRepaired = false;
 
   const badText = /请确认|需要您|无法执行|无法完成|被拒绝|暂无法|无法调用/.test(
     parsed.markdown.slice(0, 500)
   );
-  const compliant =
-    result.code === 0 &&
-    !result.timedOut &&
-    parsed.hasJson &&
-    parsed.markdown.length >= 200 &&
-    parsed.proposed_changes.length >= 1 &&
-    !badText;
+  const markdownValid = result.code === 0 && !result.timedOut && parsed.markdown.length >= 200 && !badText;
+
+  // 轻量格式修正微循环：正文已合格但 JSON 缺失或 Zod 校验未通过时，不废弃分析结果，发起最多 1 次轻量 JSON 修复
+  if (markdownValid && !parsed.ok) {
+    const originalMarkdown = parsed.markdown;
+    log(`#${demand.id} 分析 JSON 契约校验失败（${parsed.issues.length} 项），触发 1 轮轻量格式修正...`);
+    const repairPromptText = buildAnalysisFormatRepairPrompt(result.output, parsed.issues);
+    const repairPromptFile = promptPath(cfg, demand.id, 'repair-');
+    fs.writeFileSync(repairPromptFile, repairPromptText, 'utf8');
+
+    const repairResult = await runAgent(cfg, repairPromptFile, demand.id, {
+      auto: { ...auto, timeout_minutes: Math.min(Number(auto.timeout_minutes) || 20, 5) },
+      promptText: repairPromptText,
+      workspace: workspaceDir,
+      log_prefix: 'auto-repair',
+      overrideModel: activeModel,
+      runId
+    });
+    totalInputTokens += (repairResult.usage && repairResult.usage.input_tokens) || 0;
+    totalOutputTokens += (repairResult.usage && repairResult.usage.output_tokens) || 0;
+
+    if (repairResult.code === 0 && !repairResult.timedOut) {
+      const repaired = parseAgentOutput(repairResult.output);
+      if (repaired.ok) {
+        parsed = {
+          ...repaired,
+          markdown: originalMarkdown
+        };
+        formatRepaired = true;
+        log(`#${demand.id} 格式修正微循环成功，保留原分析正文并继续提交`);
+      } else {
+        parsed = {
+          ...repaired,
+          markdown: originalMarkdown
+        };
+        log(`#${demand.id} 格式修正微循环后仍未通过契约校验：${repaired.errorSummary.replace(/\n/g, '；')}`);
+      }
+    }
+  }
+
+  if (cfg.max_tokens_per_task > 0 && totalInputTokens + totalOutputTokens > cfg.max_tokens_per_task) {
+    log(
+      `#${demand.id} 单任务 Token 消耗 ${formatTokens(totalInputTokens + totalOutputTokens)} 超过设定上限 ${formatTokens(
+        cfg.max_tokens_per_task
+      )}`
+    );
+  }
+
+  const compliant = markdownValid && parsed.ok && parsed.proposed_changes.length >= 1;
 
   if (!compliant) {
     try {
@@ -319,13 +386,19 @@ async function analyzeDemand(
       /* ignore */
     }
     const gaveUp = attempts >= 2;
-    const category = classifyFailure({
-      timedOut: result.timedOut,
-      code: result.code,
-      output: result.output,
-      reason: `non_compliant_exit_${result.code}`
-    });
-    const snippet = extractErrorSnippet(result.output, 30, 2048);
+    const category =
+      markdownValid && !parsed.ok
+        ? 'CONTRACT_INVALID'
+        : classifyFailure({
+            timedOut: result.timedOut,
+            code: result.code,
+            output: result.output,
+            reason: `non_compliant_exit_${result.code}`
+          });
+    const snippet =
+      (parsed.errorSummary ? `契约校验失败：\n${parsed.errorSummary}\n\n` : '') +
+      (extractErrorSnippet(result.output, 30, 1600) ||
+        `exit=${result.code}, hasJson=${parsed.hasJson}, len=${parsed.markdown.length}`);
 
     entry.auto = {
       status: gaveUp ? 'gave_up' : 'failed',
@@ -334,6 +407,8 @@ async function analyzeDemand(
       attempts,
       run_id: runId,
       model: usedModel,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
       log: result.logFile,
       at: new Date().toISOString()
     };
@@ -347,9 +422,11 @@ async function analyzeDemand(
       status: gaveUp ? 'needs_intervention' : 'failed',
       attempt: attempts,
       model: usedModel,
-      duration_ms: result.durationMs || Date.now() - startedMs,
+      duration_ms: Date.now() - startedMs,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
       failure_category: category,
-      error_snippet: snippet || `exit=${result.code}, hasJson=${parsed.hasJson}, len=${parsed.markdown.length}`,
+      error_snippet: snippet.slice(0, 2048),
       started_at: startedIso,
       finished_at: new Date().toISOString()
     });
@@ -359,7 +436,15 @@ async function analyzeDemand(
         parsed.markdown.length
       }），已释放认领，日志：${result.logFile}`
     );
-    return { ok: false, reason: 'output_not_compliant', failure_category: category, run_id: runId, log: result.logFile };
+    return {
+      ok: false,
+      reason: 'output_not_compliant',
+      failure_category: category,
+      run_id: runId,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
+      log: result.logFile
+    };
   }
 
   try {
@@ -388,6 +473,9 @@ async function analyzeDemand(
       attempts,
       run_id: runId,
       model: usedModel,
+      format_repaired: formatRepaired,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
       finished_at: finishedIso,
       log: result.logFile,
       hours: parsed.estimated_hours || null,
@@ -402,22 +490,33 @@ async function analyzeDemand(
       status: 'succeeded',
       attempt: attempts,
       model: usedModel,
-      duration_ms: result.durationMs || Date.now() - startedMs,
+      duration_ms: Date.now() - startedMs,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
       started_at: startedIso,
       finished_at: finishedIso
     });
     log(
       `#${demand.id} 自动分析已提交（${parsed.proposed_changes.length} 个改造点，预估 ${
         parsed.estimated_hours || '-'
-      }h）`
+      }h，Token ${formatTokens(totalInputTokens + totalOutputTokens)}${formatRepaired ? '，经 1 轮格式修正' : ''}）`
     );
-    return { ok: true, run_id: runId, log: result.logFile };
+    return {
+      ok: true,
+      run_id: runId,
+      format_repaired: formatRepaired,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
+      log: result.logFile
+    };
   } catch (err) {
     entry.auto = {
       status: 'failed',
       reason: `submit_failed:${err.message}`,
       run_id: runId,
       model: usedModel,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
       log: result.logFile,
       at: new Date().toISOString()
     };
@@ -430,7 +529,9 @@ async function analyzeDemand(
       status: 'failed',
       attempt: attempts,
       model: usedModel,
-      duration_ms: result.durationMs || Date.now() - startedMs,
+      duration_ms: Date.now() - startedMs,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
       failure_category: 'MODEL_API_ERROR',
       error_snippet: extractErrorSnippet(err.message, 30, 2048),
       started_at: startedIso,
