@@ -7,10 +7,14 @@ const os = require('os');
 const { execFileSync } = require('child_process');
 const {
   CONFIG_PATH,
+  PROFILES_DIR,
   HOME_DIR,
   loadConfig,
   loadRaw,
   saveRaw,
+  loadGlobalConfig,
+  saveGlobalConfig,
+  ensureMigrated,
   addProfile,
   setDefaultProfile,
   removeProfile,
@@ -143,7 +147,10 @@ async function cmdProfile(positional, flags) {
       name: String(flags.name),
       domain: flags.domain ? String(flags.domain).replace(/\/+$/, '') : undefined,
       token: flags.token ? String(flags.token) : undefined,
+      keychain_account: flags['keychain-account'] ? String(flags['keychain-account']) : undefined,
       project_uuid: flags['project-uuid'] ? String(flags['project-uuid']) : undefined,
+      workspace: flags.workspace ? path.resolve(String(flags.workspace)) : undefined,
+      base_branch: flags['base-branch'] ? String(flags['base-branch']) : undefined,
       label: flags.label ? String(flags.label) : undefined,
       inbox_dir: flags['inbox-dir'] ? String(flags['inbox-dir']) : undefined,
       dispatch: {
@@ -152,7 +159,7 @@ async function cmdProfile(positional, flags) {
       },
       setDefault: Boolean(flags.default) || Boolean(flags['set-default'])
     });
-    console.log(`已保存连接「${flags.name}」→ ${CONFIG_PATH}（600）`);
+    console.log(`已保存连接「${flags.name}」→ ${PROFILES_DIR}/${flags.name}.json（0600）`);
     console.log(`  域名：${saved.domain}`);
     console.log(`  Token：${maskToken(saved.token)}`);
     console.log(`  项目：${saved.project_uuid || '（未指定）'}`);
@@ -245,6 +252,15 @@ async function cmdInit(flags) {
 }
 
 async function cmdConfig(flags) {
+  if (flags['max-concurrent'] || flags.editor) {
+    const g = loadGlobalConfig();
+    if (flags['max-concurrent']) g.max_concurrent_agents = Math.max(Number(flags['max-concurrent']) || 3, 1);
+    if (flags.editor) g.editor = String(flags.editor);
+    const saved = saveGlobalConfig(g);
+    console.log(JSON.stringify({ config_path: CONFIG_PATH, ...saved }, null, 2));
+    return;
+  }
+  ensureMigrated();
   const cfg = loadCfg(flags);
   console.log(
     JSON.stringify({ ...cfg, token: maskToken(cfg.token), has_token: Boolean(cfg.token) }, null, 2)
@@ -303,20 +319,21 @@ function detectAgents() {
   return found;
 }
 
+// 安全 stdin 管道模式推荐命令（已废除不安全的 $(cat {prompt}) Shell 拼接）
 function recommendedCommand(bin) {
   if (bin === 'cursor-agent') {
-    return 'cursor-agent -p --mode plan --trust "$(cat {prompt})"';
+    return 'cursor-agent -p --mode plan --trust';
   }
-  if (bin === 'claude') return 'claude -p "$(cat {prompt})"';
-  if (bin === 'codex') return 'codex exec "$(cat {prompt})"';
+  if (bin === 'claude') return 'claude -p';
+  if (bin === 'codex') return 'codex exec -';
   return '';
 }
 
-// 实施需要写权限：去掉 plan 模式，保留非交互
+// 实施需要写权限：去掉 plan 模式，保留非交互，Prompt 由 stdin 管道传入
 function recommendedImplementCommand(bin) {
-  if (bin === 'cursor-agent') return 'cursor-agent -p --trust "$(cat {prompt})"';
-  if (bin === 'claude') return 'claude -p --permission-mode acceptEdits "$(cat {prompt})"';
-  if (bin === 'codex') return 'codex exec --full-auto "$(cat {prompt})"';
+  if (bin === 'cursor-agent') return 'cursor-agent -p --trust';
+  if (bin === 'claude') return 'claude -p --permission-mode acceptEdits';
+  if (bin === 'codex') return 'codex exec --full-auto -';
   return '';
 }
 
@@ -397,15 +414,27 @@ async function cmdAuto(flags) {
     flags.implementation ||
     flags['impl-command'] ||
     flags['impl-workspace'] ||
+    flags['impl-model'] ||
     flags['impl-timeout'] ||
     flags['impl-verify'] ||
-    flags['impl-max-attempts'];
+    flags['impl-max-attempts'] ||
+    flags['base-branch'] ||
+    flags['auto-push'] ||
+    flags.worktree;
 
-  if (flags.on || flags.off || flags.command || flags.workspace || flags.timeout || implTouched) {
+  if (flags['max-concurrent']) {
+    raw.max_concurrent_agents = Math.max(Number(flags['max-concurrent']) || 3, 1);
+  }
+
+  if (flags.on || flags.off || flags.command || flags.workspace || flags.model || flags.timeout || flags['max-concurrent'] || implTouched) {
     if (flags.on) auto.enabled = true;
     if (flags.off) auto.enabled = false;
     if (flags.command) auto.command = String(flags.command);
-    if (flags.workspace) auto.workspace = path.resolve(String(flags.workspace));
+    if (flags.model) auto.model = String(flags.model);
+    if (flags.workspace) {
+      auto.workspace = path.resolve(String(flags.workspace));
+      profile.workspace = auto.workspace;
+    }
     if (flags.timeout) auto.timeout_minutes = Number(flags.timeout);
     if (auto.enabled && !auto.command) {
       const fallback = detectAgents()[0];
@@ -416,7 +445,19 @@ async function cmdAuto(flags) {
     if (implFlag === 'on') impl.enabled = true;
     if (implFlag === 'off') impl.enabled = false;
     if (flags['impl-command']) impl.command = String(flags['impl-command']);
-    if (flags['impl-workspace']) impl.workspace = path.resolve(String(flags['impl-workspace']));
+    if (flags['impl-model']) impl.model = String(flags['impl-model']);
+    if (flags['impl-workspace']) {
+      impl.workspace = path.resolve(String(flags['impl-workspace']));
+      if (!profile.workspace) profile.workspace = impl.workspace;
+    }
+    if (flags['base-branch']) {
+      impl.base_branch = String(flags['base-branch']);
+      profile.base_branch = impl.base_branch;
+    }
+    if (flags['auto-push'] === 'on' || flags['auto-push'] === true) impl.auto_push = true;
+    if (flags['auto-push'] === 'off') impl.auto_push = false;
+    if (flags.worktree === 'on' || flags.worktree === true) impl.use_worktree = true;
+    if (flags.worktree === 'off') impl.use_worktree = false;
     if (flags['impl-timeout']) impl.timeout_minutes = Number(flags['impl-timeout']);
     if (flags['impl-max-attempts']) impl.max_attempts = Number(flags['impl-max-attempts']);
     if (flags['impl-verify']) {
@@ -433,13 +474,17 @@ async function cmdAuto(flags) {
     profile.auto_analysis = auto;
     profile.auto_implementation = impl;
     saveRaw(raw);
+    console.log(`[${cfg.name}] 全局最大并行 Agent 数：${raw.max_concurrent_agents || 3}`);
     console.log(`[${cfg.name}] 自动分析：${auto.enabled ? '已开启' : '已关闭'}`);
     if (auto.command) console.log(`  命令：${auto.command}`);
+    if (auto.model) console.log(`  模型：${auto.model}`);
     if (auto.workspace) console.log(`  工作目录：${auto.workspace}`);
     console.log(`  超时：${auto.timeout_minutes || 20} 分钟`);
-    console.log(`[${cfg.name}] 自动实施：${impl.enabled ? '已开启' : '已关闭'}`);
+    console.log(`[${cfg.name}] 自动实施：${impl.enabled ? '已开启' : '已关闭'}（git worktree 沙箱：${impl.use_worktree !== false ? '开启' : '关闭'}，自动推送：${impl.auto_push ? '开启' : '关闭'}）`);
     if (impl.command) console.log(`  命令：${impl.command}`);
+    if (impl.model) console.log(`  模型：${impl.model}`);
     console.log(`  工作目录：${impl.workspace || '（未配置，自动实施不会启动）'}`);
+    if (impl.base_branch) console.log(`  基线分支：${impl.base_branch}`);
     console.log(`  超时：${impl.timeout_minutes || 60} 分钟｜重试上限：${impl.max_attempts || 2} 次`);
     if (impl.verify_commands && impl.verify_commands.length) {
       console.log(`  验证命令：${impl.verify_commands.join(' ;; ')}`);

@@ -133,6 +133,19 @@ class WepivotApi {
     return this.request('POST', `/demands/${id}/human_reject`, { body: payload });
   }
 
+  // ---- 状态跃迁与监控干预 ----
+  reportRun(payload) {
+    return this.request('POST', '/runs', { body: payload, timeout: 15000 });
+  }
+
+  retryRun(runId, payload = {}) {
+    return this.request('POST', `/runs/${encodeURIComponent(runId)}/retry`, { body: payload });
+  }
+
+  interveneNote(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/intervene_note`, { body: payload });
+  }
+
   // ---- 文档 ----
   async listDocuments(query) {
     const data = await this.request('GET', '/documents', { query });

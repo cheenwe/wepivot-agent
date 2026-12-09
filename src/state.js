@@ -1,22 +1,36 @@
-// 运行状态：按连接（profile）隔离的游标 / 队列 / 心跳 / 单实例锁
+// 运行状态：按连接（profile）隔离在 ~/.wepivot/runtime/<profile>/（cursor.json / state.json / daemon.pid）
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
-const { HOME_DIR, ensureDir, readJson } = require('./config');
+const { HOME_DIR, ensureDir, readJson, atomicWriteJson } = require('./config/loader');
+const { safeProfileFilename } = require('./config/migrator');
+const { getRuntimePaths } = require('./daemon/scheduler');
 
 const MAX_EVENT_IDS = 300;
 
 function safeName(profile) {
-  return String(profile || 'default').replace(/[^\w.-]+/g, '_');
+  return safeProfileFilename(profile);
 }
 
-function statePath(profile) {
+function legacyStatePath(profile) {
   return path.join(HOME_DIR, `state-${safeName(profile)}.json`);
 }
 
-function pidPath(profile) {
+function legacyPidPath(profile) {
   return path.join(HOME_DIR, `daemon-${safeName(profile)}.pid`);
+}
+
+function statePath(profile) {
+  return getRuntimePaths(profile).stateFile;
+}
+
+function cursorPath(profile) {
+  return getRuntimePaths(profile).cursorFile;
+}
+
+function pidPath(profile) {
+  return getRuntimePaths(profile).pidFile;
 }
 
 function defaultState() {
@@ -33,16 +47,36 @@ function defaultState() {
 }
 
 function loadState(profile) {
-  return { ...defaultState(), ...(readJson(statePath(profile)) || {}), profile };
+  const paths = getRuntimePaths(profile);
+  let loaded = readJson(paths.stateFile);
+  if (!loaded) {
+    const legacy = readJson(legacyStatePath(profile));
+    if (legacy) {
+      loaded = legacy;
+    }
+  }
+  const cursorObj = readJson(paths.cursorFile);
+  const merged = { ...defaultState(), ...(loaded || {}), profile };
+  if (cursorObj && cursorObj.cursor !== undefined && cursorObj.cursor !== null) {
+    merged.cursor = cursorObj.cursor;
+  }
+  return merged;
 }
 
 function saveState(profile, state) {
-  ensureDir(HOME_DIR);
+  const paths = getRuntimePaths(profile);
+  ensureDir(paths.dir);
   state.seen_event_ids = (state.seen_event_ids || []).slice(-MAX_EVENT_IDS);
-  const file = statePath(profile);
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  atomicWriteJson(paths.stateFile, state, 0o600);
+  atomicWriteJson(
+    paths.cursorFile,
+    {
+      profile,
+      cursor: state.cursor || 0,
+      updated_at: new Date().toISOString()
+    },
+    0o600
+  );
   return state;
 }
 
@@ -56,11 +90,15 @@ function rememberEvent(state, eventId) {
 }
 
 function readPid(profile) {
-  try {
-    return Number(fs.readFileSync(pidPath(profile), 'utf8').trim()) || 0;
-  } catch (_err) {
-    return 0;
+  for (const file of [pidPath(profile), legacyPidPath(profile)]) {
+    try {
+      const pid = Number(fs.readFileSync(file, 'utf8').trim()) || 0;
+      if (pid) return pid;
+    } catch (_err) {
+      /* ignore */
+    }
   }
+  return 0;
 }
 
 function isRunning(pid) {
@@ -74,19 +112,23 @@ function isRunning(pid) {
 }
 
 function acquireLock(profile) {
-  ensureDir(HOME_DIR);
+  const paths = getRuntimePaths(profile);
+  ensureDir(paths.dir);
   const existing = readPid(profile);
   if (existing && isRunning(existing) && existing !== process.pid) {
     return { ok: false, pid: existing };
   }
-  fs.writeFileSync(pidPath(profile), String(process.pid), { mode: 0o600 });
+  const tmp = `${paths.pidFile}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, String(process.pid), { mode: 0o600 });
+  fs.renameSync(tmp, paths.pidFile);
   return { ok: true, pid: process.pid };
 }
 
 function releaseLock(profile) {
-  if (readPid(profile) === process.pid) {
+  for (const file of [pidPath(profile), legacyPidPath(profile)]) {
     try {
-      fs.unlinkSync(pidPath(profile));
+      const current = Number(fs.readFileSync(file, 'utf8').trim()) || 0;
+      if (current === process.pid) fs.unlinkSync(file);
     } catch (_err) {
       /* ignore */
     }
@@ -106,6 +148,7 @@ function stopProfile(profile) {
 
 module.exports = {
   statePath,
+  cursorPath,
   pidPath,
   defaultState,
   loadState,

@@ -1,0 +1,503 @@
+// 三层配置加载器：
+//   Layer 1: 全局配置 ~/.wepivot/config.json（default_profile, max_concurrent_agents, editor）
+//   Layer 2: 独立 Profile ~/.wepivot/profiles/<name>.json（0600，原子写入，每项目一文件）
+//   Layer 3: 项目仓库契约 <workspace>/.wepivot.json（可入 Git，无 Token，自动合并）
+// 解析优先级：--profile > 环境变量 WEPIVOT_PROFILE > 窗口绑定文件 > default_profile > 第一个 profile
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const {
+  ensureDir,
+  atomicWriteJson,
+  readJsonSafe,
+  safeProfileFilename,
+  migrateLegacyConfig
+} = require('./migrator');
+
+const HOME_DIR = process.env.WEPIVOT_HOME || path.join(os.homedir(), '.wepivot');
+const CONFIG_PATH = path.join(HOME_DIR, 'config.json');
+const PROFILES_DIR = path.join(HOME_DIR, 'profiles');
+const RUNTIME_DIR = path.join(HOME_DIR, 'runtime');
+const INBOX_ROOT = path.join(os.homedir(), 'workspace', 'ai', 'wepivot-agent', 'inbox');
+
+const AUTO_DEFAULTS = {
+  enabled: false,
+  command: '',
+  workspace: '',
+  model: '',
+  timeout_minutes: 20
+};
+
+// 自动实施：默认关闭，需人工开启；启用 worktree 隔离后允许同项目多需求并行实施
+const AUTO_IMPL_DEFAULTS = {
+  enabled: false,
+  command: '',
+  workspace: '',
+  model: '',
+  base_branch: '',
+  use_worktree: true,
+  auto_push: false,
+  timeout_minutes: 60,
+  max_attempts: 2,
+  max_verify_repairs: 2,
+  verify_commands: []
+};
+
+const SHARED_DEFAULTS = {
+  default_profile: '',
+  max_concurrent_agents: 3,
+  editor: '',
+  poll: { wait_seconds: 20, idle_backoff_ms: 1000, max_backoff_ms: 60000 },
+  sync_interval_ms: 5 * 60 * 1000,
+  stages: {
+    analysis: 'pending_analysis,rejected',
+    implementation: 'approved'
+  },
+  inbox_root: INBOX_ROOT
+};
+
+let migrationCheckedForHome = '';
+
+function expandHome(input) {
+  if (!input || typeof input !== 'string') return input;
+  return input.startsWith('~') ? path.join(os.homedir(), input.slice(1)) : input;
+}
+
+function deepMerge(base, override) {
+  const out = { ...(base || {}) };
+  for (const [key, value] of Object.entries(override || {})) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      out[key] = deepMerge(base && base[key] ? base[key] : {}, value);
+    } else if (value !== undefined && value !== null && value !== '') {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function readJson(file) {
+  return readJsonSafe(file);
+}
+
+function profilePath(name) {
+  return path.join(PROFILES_DIR, `${safeProfileFilename(name)}.json`);
+}
+
+function profileRuntimeDir(name) {
+  return path.join(RUNTIME_DIR, safeProfileFilename(name));
+}
+
+function newProfile(name, seed = {}) {
+  const workspace = seed.workspace ||
+    (seed.auto_implementation && seed.auto_implementation.workspace) ||
+    (seed.auto_analysis && seed.auto_analysis.workspace) ||
+    '';
+  const defaultInbox = path.join(profileRuntimeDir(name), 'inbox');
+  return {
+    name,
+    label: seed.label || name,
+    domain: seed.domain || '',
+    token: seed.token || '',
+    keychain_account: seed.keychain_account || '',
+    project_uuid: seed.project_uuid || '',
+    workspace: workspace ? expandHome(workspace) : '',
+    base_branch: seed.base_branch || '',
+    inbox_dir: seed.inbox_dir ? expandHome(seed.inbox_dir) : defaultInbox,
+    dispatch: deepMerge({ command: '', open_editor: '' }, seed.dispatch || {}),
+    auto_analysis: deepMerge(AUTO_DEFAULTS, seed.auto_analysis || {}),
+    auto_implementation: deepMerge(AUTO_IMPL_DEFAULTS, seed.auto_implementation || {}),
+    notify: deepMerge({ desktop: true, min_interval_minutes: 10 }, seed.notify || {})
+  };
+}
+
+function ensureMigrated() {
+  if (migrationCheckedForHome === HOME_DIR) return { migrated: false, count: 0 };
+  migrationCheckedForHome = HOME_DIR;
+  return migrateLegacyConfig({
+    homeDir: HOME_DIR,
+    configPath: CONFIG_PATH,
+    profilesDir: PROFILES_DIR,
+    normalizeProfile: newProfile
+  });
+}
+
+function readKeychainToken(account) {
+  if (!account || process.platform !== 'darwin') return '';
+  try {
+    return execFileSync(
+      'security',
+      ['find-generic-password', '-s', 'wepivot-agent', '-a', String(account), '-w'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }
+    ).trim();
+  } catch (_err) {
+    return '';
+  }
+}
+
+/** 读取全局配置 ~/.wepivot/config.json */
+function loadGlobalConfig() {
+  ensureMigrated();
+  const raw = readJson(CONFIG_PATH) || {};
+  const merged = deepMerge(SHARED_DEFAULTS, {
+    default_profile: raw.default_profile,
+    max_concurrent_agents: Number(raw.max_concurrent_agents) > 0 ? Number(raw.max_concurrent_agents) : 3,
+    editor: raw.editor,
+    poll: raw.poll,
+    sync_interval_ms: raw.sync_interval_ms,
+    stages: raw.stages,
+    inbox_root: raw.inbox_root
+  });
+  return merged;
+}
+
+function saveGlobalConfig(globalCfg) {
+  const clean = {
+    default_profile: globalCfg.default_profile || '',
+    max_concurrent_agents: Number(globalCfg.max_concurrent_agents) > 0 ? Number(globalCfg.max_concurrent_agents) : 3,
+    editor: globalCfg.editor || '',
+    poll: globalCfg.poll || SHARED_DEFAULTS.poll,
+    sync_interval_ms: globalCfg.sync_interval_ms || SHARED_DEFAULTS.sync_interval_ms,
+    stages: globalCfg.stages || SHARED_DEFAULTS.stages,
+    inbox_root: globalCfg.inbox_root || SHARED_DEFAULTS.inbox_root
+  };
+  atomicWriteJson(CONFIG_PATH, clean, 0o600);
+  return clean;
+}
+
+/** 读取所有独立 Profile 文件 (~/.wepivot/profiles/*.json) */
+function loadAllProfilesMap() {
+  ensureMigrated();
+  const map = {};
+  if (!fs.existsSync(PROFILES_DIR)) return map;
+  for (const entry of fs.readdirSync(PROFILES_DIR)) {
+    if (!entry.endsWith('.json')) continue;
+    const file = path.join(PROFILES_DIR, entry);
+    const data = readJson(file);
+    if (!data || typeof data !== 'object') continue;
+    const name = data.name || entry.replace(/\.json$/i, '');
+    map[name] = newProfile(name, data);
+  }
+  return map;
+}
+
+function saveProfileFile(name, profileData) {
+  ensureMigrated();
+  const normalized = newProfile(name, profileData);
+  atomicWriteJson(profilePath(name), normalized, 0o600);
+  return normalized;
+}
+
+function deleteProfileFile(name) {
+  const file = profilePath(name);
+  try {
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+  } catch (_err) {
+    /* ignore */
+  }
+}
+
+/**
+ * 兼容旧接口 loadRaw()/saveRaw()：返回 { ...global, profiles: { ... } }
+ * 写入时自动拆分写入全局 config.json 与各个独立的 profiles/<name>.json（原子操作）
+ */
+function loadRaw() {
+  const globalCfg = loadGlobalConfig();
+  const profiles = loadAllProfilesMap();
+  return { ...globalCfg, profiles };
+}
+
+function saveRaw(raw) {
+  ensureMigrated();
+  saveGlobalConfig(raw);
+  const existing = new Set(Object.keys(loadAllProfilesMap()));
+  const incoming = raw.profiles && typeof raw.profiles === 'object' ? raw.profiles : {};
+  for (const [name, data] of Object.entries(incoming)) {
+    saveProfileFile(name, data);
+    existing.delete(name);
+  }
+  for (const removed of existing) {
+    deleteProfileFile(removed);
+  }
+  return loadRaw();
+}
+
+/** 读取 Layer 3 项目仓库契约：<workspace>/.wepivot.json（可入 Git，无 Token） */
+function loadRepoContract(workspaceDir) {
+  if (!workspaceDir) return null;
+  const dir = expandHome(workspaceDir);
+  const file = path.join(dir, '.wepivot.json');
+  const json = readJson(file);
+  if (!json || typeof json !== 'object') return null;
+  // 安全过滤：仓库契约禁止注入 token / keychain_account
+  const { token: _t, keychain_account: _k, ...safe } = json;
+  return { ...safe, _contract_path: file };
+}
+
+function mergeRepoContract(cfg, contract) {
+  if (!contract) return cfg;
+  const out = { ...cfg };
+  if (!out.project_uuid && contract.project_uuid) {
+    out.project_uuid = String(contract.project_uuid);
+  }
+  if (!out.base_branch && contract.base_branch) {
+    out.base_branch = String(contract.base_branch);
+  }
+  if (contract.analysis && typeof contract.analysis === 'object') {
+    out.auto_analysis = {
+      ...out.auto_analysis,
+      timeout_minutes:
+        contract.analysis.timeout_minutes !== undefined &&
+        (!out.auto_analysis.timeout_minutes || out.auto_analysis.timeout_minutes === AUTO_DEFAULTS.timeout_minutes)
+          ? Number(contract.analysis.timeout_minutes)
+          : out.auto_analysis.timeout_minutes
+    };
+  }
+  if (contract.implementation && typeof contract.implementation === 'object') {
+    const repoVerify = Array.isArray(contract.implementation.verify_commands)
+      ? contract.implementation.verify_commands.filter(Boolean)
+      : [];
+    const localVerify = Array.isArray(out.auto_implementation.verify_commands)
+      ? out.auto_implementation.verify_commands.filter(Boolean)
+      : [];
+    out.auto_implementation = {
+      ...out.auto_implementation,
+      base_branch: out.auto_implementation.base_branch || out.base_branch || contract.base_branch || '',
+      verify_commands: localVerify.length ? localVerify : repoVerify,
+      timeout_minutes:
+        contract.implementation.timeout_minutes !== undefined &&
+        (!out.auto_implementation.timeout_minutes ||
+          out.auto_implementation.timeout_minutes === AUTO_IMPL_DEFAULTS.timeout_minutes)
+          ? Number(contract.implementation.timeout_minutes)
+          : out.auto_implementation.timeout_minutes,
+      max_attempts:
+        contract.implementation.max_attempts !== undefined &&
+        out.auto_implementation.max_attempts === AUTO_IMPL_DEFAULTS.max_attempts
+          ? Number(contract.implementation.max_attempts)
+          : out.auto_implementation.max_attempts,
+      auto_push:
+        out.auto_implementation.auto_push || Boolean(contract.implementation.auto_push)
+    };
+  }
+  out.repo_contract = contract._contract_path;
+  return out;
+}
+
+/** 读取窗口绑定：.wepivot.json / wepivot.config.json / .wepivot/workspace.json / .vscode/settings.json */
+function readWorkspaceProfile(workspaceDir) {
+  const dir = workspaceDir || process.cwd();
+  const files = [
+    path.join(dir, '.wepivot.json'),
+    path.join(dir, 'wepivot.config.json'),
+    path.join(dir, '.wepivot', 'workspace.json'),
+    path.join(dir, '.vscode', 'settings.json')
+  ];
+  for (const file of files) {
+    const json = readJson(file);
+    if (!json) continue;
+    const value =
+      json.profile ||
+      json.wepivot?.profile ||
+      json['wepivot.profile'] ||
+      (json.connections && json.active);
+    if (value && typeof value === 'string') return value;
+  }
+  return '';
+}
+
+function resolveProfileName(raw, { profile, workspace } = {}) {
+  const explicit = profile || process.env.WEPIVOT_PROFILE || readWorkspaceProfile(workspace);
+  if (explicit && raw.profiles[explicit]) return explicit;
+  // 若工作区 .wepivot.json 指定了 project_uuid，按 project_uuid 自动匹配对应 Profile
+  const contract = loadRepoContract(workspace || process.cwd());
+  if (contract && contract.project_uuid) {
+    for (const [name, item] of Object.entries(raw.profiles)) {
+      if (item.project_uuid && item.project_uuid === contract.project_uuid) return name;
+    }
+  }
+  if (raw.default_profile && raw.profiles[raw.default_profile]) return raw.default_profile;
+  const keys = Object.keys(raw.profiles);
+  return keys[0] || '';
+}
+
+/** 解析出单个连接的完整三层合并配置 */
+function loadConfig({ profile, workspace } = {}) {
+  const raw = loadRaw();
+  const name = resolveProfileName(raw, { profile, workspace });
+  const found = raw.profiles[name];
+  if (!found) {
+    const err = new Error(
+      `未找到连接配置${name ? `「${name}」` : ''}。可用配置：${Object.keys(raw.profiles).join(', ') || '（空）'}。\n请执行：wepivot profile add --name <连接名> --domain <平台域名> --token <Token> --project-uuid <项目uuid>`
+    );
+    err.code = 'NO_PROFILE';
+    throw err;
+  }
+
+  let cfg = deepMerge(
+    {
+      max_concurrent_agents: raw.max_concurrent_agents,
+      editor: raw.editor,
+      poll: raw.poll,
+      sync_interval_ms: raw.sync_interval_ms,
+      stages: raw.stages,
+      inbox_root: raw.inbox_root,
+      auto_analysis: AUTO_DEFAULTS,
+      auto_implementation: AUTO_IMPL_DEFAULTS,
+      notify: { desktop: true, min_interval_minutes: 10 }
+    },
+    found
+  );
+
+  // 若未明文配置 token 但配置了 keychain_account，从 macOS Keychain 读取
+  if (!cfg.token && cfg.keychain_account) {
+    cfg.token = readKeychainToken(cfg.keychain_account);
+  }
+
+  const effectiveWorkspace = expandHome(
+    cfg.workspace ||
+      cfg.auto_implementation.workspace ||
+      cfg.auto_analysis.workspace ||
+      workspace ||
+      ''
+  );
+  if (effectiveWorkspace) {
+    cfg.workspace = effectiveWorkspace;
+    if (!cfg.auto_analysis.workspace) cfg.auto_analysis.workspace = effectiveWorkspace;
+    if (!cfg.auto_implementation.workspace) cfg.auto_implementation.workspace = effectiveWorkspace;
+  }
+
+  const contract = loadRepoContract(effectiveWorkspace);
+  cfg = mergeRepoContract(cfg, contract);
+
+  cfg.name = name;
+  cfg.label = cfg.label || name;
+  cfg.runtime_dir = profileRuntimeDir(name);
+  cfg.inbox_dir = expandHome(cfg.inbox_dir || path.join(cfg.runtime_dir, 'inbox'));
+  cfg.logs_dir = path.join(cfg.runtime_dir, 'logs');
+  cfg.worktrees_dir = path.join(cfg.runtime_dir, 'worktrees');
+  cfg.home_dir = HOME_DIR;
+  cfg.config_path = CONFIG_PATH;
+  cfg.profile_path = profilePath(name);
+  cfg.available_profiles = Object.keys(raw.profiles);
+  cfg.default_profile = raw.default_profile;
+  return cfg;
+}
+
+function addProfile({
+  name,
+  domain,
+  token,
+  keychain_account,
+  project_uuid,
+  workspace,
+  base_branch,
+  label,
+  inbox_dir,
+  setDefault = false,
+  dispatch
+}) {
+  if (!name) throw new Error('缺少配置名（--name）');
+  const raw = loadRaw();
+  const prev = raw.profiles[name] || {};
+  const next = deepMerge(newProfile(name, prev), {
+    name,
+    label: label || prev.label || name,
+    domain: domain || prev.domain,
+    token: token || prev.token,
+    keychain_account: keychain_account || prev.keychain_account,
+    project_uuid: project_uuid || prev.project_uuid,
+    workspace: workspace ? expandHome(workspace) : prev.workspace,
+    base_branch: base_branch || prev.base_branch,
+    inbox_dir: inbox_dir ? expandHome(inbox_dir) : prev.inbox_dir,
+    dispatch: deepMerge(prev.dispatch || { command: '', open_editor: '' }, dispatch || {})
+  });
+  saveProfileFile(name, next);
+  if (setDefault || !raw.default_profile) {
+    saveGlobalConfig({ ...raw, default_profile: name });
+  }
+  return next;
+}
+
+function setDefaultProfile(name) {
+  const raw = loadRaw();
+  if (!raw.profiles[name]) throw new Error(`配置「${name}」不存在`);
+  saveGlobalConfig({ ...raw, default_profile: name });
+}
+
+function removeProfile(name) {
+  const raw = loadRaw();
+  deleteProfileFile(name);
+  delete raw.profiles[name];
+  if (raw.default_profile === name) {
+    saveGlobalConfig({ ...raw, default_profile: Object.keys(raw.profiles)[0] || '' });
+  }
+}
+
+function bindWorkspace(workspaceDir, profileName) {
+  const dir = workspaceDir || process.cwd();
+  const file = path.join(dir, 'wepivot.config.json');
+  const current = readJson(file) || {};
+  current.profile = profileName;
+  atomicWriteJson(file, current, 0o644);
+  return file;
+}
+
+function listProfiles() {
+  const raw = loadRaw();
+  return Object.entries(raw.profiles).map(([name, item]) => ({
+    name,
+    label: item.label,
+    domain: item.domain,
+    project_uuid: item.project_uuid,
+    workspace: expandHome(item.workspace || item.auto_implementation?.workspace || item.auto_analysis?.workspace || ''),
+    inbox_dir: expandHome(item.inbox_dir || path.join(profileRuntimeDir(name), 'inbox')),
+    profile_path: profilePath(name),
+    is_default: raw.default_profile === name
+  }));
+}
+
+function requireConfig(cfg) {
+  if (!cfg.domain || !cfg.token) {
+    const err = new Error(
+      `连接「${cfg.name}」缺少域名或 Token。请执行：wepivot profile add --name ${cfg.name} --domain <平台域名> --token <Token>`
+    );
+    err.code = 'NO_CONFIG';
+    throw err;
+  }
+  return cfg;
+}
+
+module.exports = {
+  SHARED_DEFAULTS,
+  AUTO_DEFAULTS,
+  AUTO_IMPL_DEFAULTS,
+  CONFIG_PATH,
+  PROFILES_DIR,
+  RUNTIME_DIR,
+  HOME_DIR,
+  INBOX_ROOT,
+  expandHome,
+  ensureDir,
+  atomicWriteJson,
+  deepMerge,
+  profilePath,
+  profileRuntimeDir,
+  loadGlobalConfig,
+  saveGlobalConfig,
+  loadRepoContract,
+  loadConfig,
+  loadRaw,
+  saveRaw,
+  saveProfileFile,
+  addProfile,
+  setDefaultProfile,
+  removeProfile,
+  bindWorkspace,
+  readWorkspaceProfile,
+  listProfiles,
+  requireConfig,
+  readJson,
+  ensureMigrated
+};

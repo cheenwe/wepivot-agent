@@ -1,0 +1,525 @@
+// 常驻守护进程（单连接多路复用 SSE + 全局并发 Semaphore + 自动降级长轮询）
+// - 同源同 Token 的多项目 Profile 复用 1 条 SSE 连接（GET /api/open/agent/stream?projects=...）
+// - 全局并发 Semaphore 限制本机同时运行的 Agent CLI 数（默认 3），配合 git worktree 解除同项目串行限制
+// - 收到 event: run_retry 时立即以 override_model 重新拉起对应任务
+// - 若服务端不支持 SSE 或防火墙拦截，自动降级回 /events?wait_seconds=20 长轮询
+'use strict';
+
+const { WepivotApi } = require('../api');
+const { SseClient } = require('../api/sse_client');
+const { loadGlobalConfig } = require('../config/loader');
+const { loadState, saveState, rememberEvent, acquireLock, releaseLock } = require('../state');
+const { syncOnce } = require('../sync');
+const { dispatchDemand } = require('../tasks');
+const { ensureRules } = require('../rules');
+const { analyzeDemand, killAgentProcesses } = require('../auto');
+const { implementDemand } = require('../runner/implementer');
+const { sendAlert } = require('../alerts');
+const { getGlobalSemaphore, getNodeId, ensureRuntimeDirs } = require('./scheduler');
+
+function stamp() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function logger(name) {
+  return (msg) => process.stdout.write(`[${stamp()}] [${name}] ${msg}\n`);
+}
+
+/** 启动自愈：释放上次进程崩溃/重启残留的运行中记录与平台锁 */
+async function recoverStaleRuns(api, cfg, state, log) {
+  const stale = [];
+  for (const [id, entry] of Object.entries(state.queue || {})) {
+    if (!entry) continue;
+    if (entry.impl && entry.impl.status === 'running') stale.push({ id, kind: 'impl' });
+    else if (entry.auto && entry.auto.status === 'running') stale.push({ id, kind: 'auto' });
+  }
+  if (!stale.length) return;
+
+  for (const item of stale) {
+    try {
+      const demand = await api.getDemand(item.id);
+      const entry = state.queue[String(item.id)] || {};
+      const stage = String((demand && demand.ai_stage) || '');
+      if (['analyzing', 'implementing'].includes(stage)) {
+        await api.release(item.id, '守护进程重启，释放上次中断的运行');
+        log(`#${item.id} 上次${item.kind === 'impl' ? '实施' : '分析'}中断（阶段 ${stage}），已释放认领`);
+      }
+      if (item.kind === 'impl') {
+        entry.impl = { ...(entry.impl || {}), status: 'failed', reason: 'interrupted' };
+      } else {
+        entry.auto = { ...(entry.auto || {}), status: 'failed', reason: 'interrupted' };
+      }
+    } catch (err) {
+      log(`#${item.id} 中断恢复失败：${err.message}`);
+    }
+  }
+  saveState(cfg.name, state);
+}
+
+function entryStage(entry) {
+  if (!entry) return null;
+  if (entry.stage) return entry.stage;
+  const stage = String(entry.ai_stage || '');
+  if (['pending_analysis', 'rejected', 'analyzing'].includes(stage)) return 'analysis';
+  if (['approved', 'implementing'].includes(stage)) return 'implementation';
+  return null;
+}
+
+/** 构建单个 Profile 的执行上下文（共享全局 Semaphore） */
+function createProfileWorker(cfg, semaphore) {
+  const log = logger(cfg.name);
+  const api = new WepivotApi(cfg);
+  ensureRuntimeDirs(cfg.name);
+  const state = loadState(cfg.name);
+  const autoPending = new Set();
+  const implPending = new Set();
+  let lastRulesAt = 0;
+  let lastSyncAt = 0;
+
+  const scheduleAuto = (demandId, cardFile, { overrideModel = '', force = false } = {}) => {
+    if (!force && (!cfg.auto_analysis || !cfg.auto_analysis.enabled)) return;
+    const key = String(demandId);
+    if (autoPending.has(key)) return;
+    const entry = state.queue[key];
+    if (!force && entry && entry.auto && ['submitted', 'skipped', 'gave_up'].includes(entry.auto.status)) return;
+    if (force && entry && entry.auto) {
+      entry.auto = { ...entry.auto, status: 'retrying' };
+    }
+
+    autoPending.add(key);
+    semaphore
+      .run(async () => {
+        try {
+          const demand = await api.getDemand(demandId);
+          if (!demand) return;
+          if (!force && !['pending_analysis', 'rejected'].includes(String(demand.ai_stage))) return;
+          let resolvedCard = cardFile || (state.queue[key] && state.queue[key].card);
+          if (!resolvedCard) {
+            const disp = await dispatchDemand(api, cfg, state, demandId, { source: 'retry', force: true });
+            resolvedCard = disp.file || (state.queue[key] && state.queue[key].card);
+          }
+          const out = await analyzeDemand(api, cfg, state, demand, {
+            cardFile: resolvedCard,
+            log,
+            overrideModel,
+            force
+          });
+          if (out && out.ok) {
+            log(`#${demandId} 自动分析完成`);
+            sendAlert(cfg, {
+              level: 'info',
+              title: `#${demandId} 分析完成，待批准`,
+              message: `${demand.code || ''} ${demand.title || ''}`.trim(),
+              demand_id: Number(demandId),
+              key: `analysis_done:${demandId}`
+            });
+          } else if (out && out.reason) {
+            const autoState = state.queue[key] && state.queue[key].auto;
+            if (autoState && autoState.status === 'gave_up') {
+              log(`#${demandId} 自动分析已放弃（${out.failure_category || out.reason}）`);
+              sendAlert(cfg, {
+                level: 'warning',
+                title: `#${demandId} 自动分析失败，需人工干预`,
+                message: `${out.failure_category || out.reason}${autoState.log ? `（日志 ${autoState.log}）` : ''}`,
+                demand_id: Number(demandId),
+                key: `analysis_gaveup:${demandId}`
+              });
+            }
+          }
+          saveState(cfg.name, state);
+        } catch (err) {
+          log(`自动分析异常：#${demandId} ${err.message}`);
+        } finally {
+          autoPending.delete(key);
+        }
+      })
+      .catch((err) => {
+        autoPending.delete(key);
+        log(`调度自动分析失败：#${demandId} ${err.message}`);
+      });
+  };
+
+  const scheduleImplement = (demandId, cardFile, { overrideModel = '', force = false } = {}) => {
+    if (!force && (!cfg.auto_implementation || !cfg.auto_implementation.enabled)) return;
+    const key = String(demandId);
+    if (implPending.has(key)) return;
+    const entry = state.queue[key];
+    if (!force && entry && entry.impl && ['completed', 'skipped', 'gave_up'].includes(entry.impl.status)) return;
+    if (force && entry && entry.impl) {
+      entry.impl = { ...entry.impl, status: 'retrying' };
+    }
+
+    implPending.add(key);
+    semaphore
+      .run(async () => {
+        try {
+          const demand = await api.getDemand(demandId);
+          if (!demand) return;
+          const stage = String(demand.ai_stage);
+          if (!force && stage !== 'approved' && !(stage === 'implementing' && demand.ai_lock_expired)) return;
+          let resolvedCard = cardFile || (state.queue[key] && state.queue[key].card);
+          if (!resolvedCard) {
+            const disp = await dispatchDemand(api, cfg, state, demandId, { source: 'retry', force: true });
+            resolvedCard = disp.file || (state.queue[key] && state.queue[key].card);
+          }
+          const out = await implementDemand(api, cfg, state, demand, {
+            cardFile: resolvedCard,
+            log,
+            overrideModel,
+            force
+          });
+          if (out && out.ok) {
+            log(`#${demandId} 自动实施完成${out.branch ? `（分支 ${out.branch}）` : ''}`);
+            sendAlert(cfg, {
+              level: 'info',
+              title: `#${demandId} 实施完成，待测试验证`,
+              message: `${demand.code || ''} ${demand.title || ''}`.trim(),
+              demand_id: Number(demandId),
+              key: `impl_done:${demandId}`
+            });
+          } else if (out && out.reason) {
+            const implState = state.queue[key] && state.queue[key].impl;
+            const gaveUp = implState && implState.status === 'gave_up';
+            const detail = out.problems && out.problems.length ? out.problems.join('；') : out.reason;
+            log(`#${demandId} 自动实施未完成（${out.failure_category || out.reason}）：${detail}`);
+            sendAlert(cfg, {
+              level: gaveUp ? 'error' : 'warning',
+              title: gaveUp ? `#${demandId} 自动实施失败，需人工干预` : `#${demandId} 实施失败，稍后重试`,
+              message: String(detail).slice(0, 180),
+              demand_id: Number(demandId),
+              key: `impl_fail:${demandId}:${(implState && implState.attempts) || 0}`
+            });
+          }
+          saveState(cfg.name, state);
+        } catch (err) {
+          log(`自动实施异常：#${demandId} ${err.message}`);
+        } finally {
+          implPending.delete(key);
+        }
+      })
+      .catch((err) => {
+        implPending.delete(key);
+        log(`调度自动实施失败：#${demandId} ${err.message}`);
+      });
+  };
+
+  const scheduleQueued = () => {
+    for (const [id, entry] of Object.entries(state.queue || {})) {
+      const st = entryStage(entry);
+      if (st === 'analysis' && !entry.acked) {
+        if (entry.ai_stage === 'rejected' && entry.auto && entry.auto.status === 'submitted') {
+          entry.auto = undefined;
+        }
+        scheduleAuto(id, entry.card);
+      } else if (st === 'implementation') {
+        scheduleImplement(id, entry.card);
+      }
+    }
+  };
+
+  const refreshRulesIfNeeded = async (force = false) => {
+    if (!force && lastRulesAt && Date.now() - lastRulesAt <= 6 * 60 * 60 * 1000) return;
+    try {
+      const rules = await ensureRules(cfg, api, { force: lastRulesAt > 0 || force });
+      lastRulesAt = Date.now();
+      log(
+        `平台规则${rules.refreshed ? '已拉取' : '使用缓存'}：spec ${rules.meta.spec_version || '-'}，${
+          (rules.instructions || '').length
+        } 字符 → ${rules.dir}`
+      );
+    } catch (err) {
+      log(`平台规则刷新失败（沿用缓存）：${err.message}`);
+    }
+  };
+
+  const runSync = async () => {
+    const out = await syncOnce(api, cfg, state, { log });
+    lastSyncAt = Date.now();
+    state.heartbeat_at = new Date().toISOString();
+    saveState(cfg.name, state);
+    log(`[sync] 分发 ${out.dispatched}，跳过 ${out.skipped}，失败 ${out.failed}；游标 ${state.cursor}`);
+    scheduleQueued();
+  };
+
+  const handleTaskDispatch = async (payload) => {
+    const demandId = payload && payload.demand_id;
+    if (!demandId) return;
+    log(`[sse] 收到 task_dispatch：#${demandId}（${payload.event || payload.ai_stage || '-'}）`);
+    try {
+      const out = await dispatchDemand(api, cfg, state, demandId, { source: 'sse', force: true });
+      saveState(cfg.name, state);
+      if (!out.skipped) {
+        if (out.stage === 'analysis') scheduleAuto(demandId, out.file);
+        if (out.stage === 'implementation') scheduleImplement(demandId, out.file);
+      }
+    } catch (err) {
+      log(`[sse] 分发 #${demandId} 失败：${err.message}`);
+    }
+  };
+
+  const handleRunRetry = async (payload) => {
+    const demandId = payload && payload.demand_id;
+    if (!demandId) return;
+    const overrideModel = (payload.override_model || '').trim();
+    const stage = payload.stage === 'implementation' ? 'implementation' : 'analysis';
+    log(
+      `[sse] 收到 run_retry：#${demandId}（stage=${stage}${overrideModel ? `，override_model=${overrideModel}` : ''}）`
+    );
+    try {
+      const out = await dispatchDemand(api, cfg, state, demandId, { source: 'run_retry', force: true });
+      const cardFile = out.file || (state.queue[String(demandId)] && state.queue[String(demandId)].card);
+      saveState(cfg.name, state);
+      if (stage === 'implementation') {
+        scheduleImplement(demandId, cardFile, { overrideModel, force: true });
+      } else {
+        scheduleAuto(demandId, cardFile, { overrideModel, force: true });
+      }
+    } catch (err) {
+      log(`[sse] 执行 run_retry #${demandId} 失败：${err.message}`);
+    }
+  };
+
+  /** 降级回长轮询模式（兼容不支持 SSE 或被代理阻断的场景） */
+  const runLongPollingFallback = async (ctx) => {
+    log(`已切换为长轮询模式（/events?wait_seconds=${cfg.poll.wait_seconds}）`);
+    let backoff = cfg.poll.idle_backoff_ms;
+    let pollFailures = 0;
+    let lastSilenceAlertAt = 0;
+
+    if (!state.cursor) {
+      try {
+        const res = await api.events('latest', 0);
+        state.cursor = (res && (res.next_cursor ?? res.cursor)) || 0;
+        saveState(cfg.name, state);
+      } catch (_err) {
+        /* ignore */
+      }
+    }
+
+    while (!ctx.stopping) {
+      try {
+        await refreshRulesIfNeeded();
+        if (Date.now() - lastSyncAt >= cfg.sync_interval_ms) {
+          await runSync();
+        }
+        state.heartbeat_at = new Date().toISOString();
+        saveState(cfg.name, state);
+
+        const res = await api.events(state.cursor || 'latest', cfg.poll.wait_seconds);
+        const events = Array.isArray(res && res.events) ? res.events : [];
+        const nextCursor = res && (res.next_cursor ?? res.cursor);
+        if (nextCursor !== undefined && nextCursor !== null) state.cursor = nextCursor;
+        state.last_event_at = events.length ? new Date().toISOString() : state.last_event_at;
+        state.heartbeat_at = new Date().toISOString();
+        state.stats = state.stats || {};
+        state.stats.events = (state.stats.events || 0) + events.length;
+
+        if (events.length) {
+          const demandIds = [];
+          for (const ev of events) {
+            if (!rememberEvent(state, ev.id ?? ev.event_id)) continue;
+            const demandId = (ev.demand && ev.demand.id) ?? ev.demand_id;
+            if (demandId && !demandIds.includes(demandId)) demandIds.push(demandId);
+          }
+          for (const demandId of demandIds) {
+            try {
+              const out = await dispatchDemand(api, cfg, state, demandId, { source: 'event' });
+              if (!out.skipped) {
+                if (out.stage === 'analysis') scheduleAuto(demandId, out.file);
+                if (out.stage === 'implementation') scheduleImplement(demandId, out.file);
+              }
+            } catch (err) {
+              log(`[event] 分发 #${demandId} 失败：${err.message}`);
+            }
+          }
+        }
+        saveState(cfg.name, state);
+        backoff = cfg.poll.idle_backoff_ms;
+        pollFailures = 0;
+      } catch (err) {
+        pollFailures += 1;
+        state.stats = state.stats || {};
+        state.stats.errors = (state.stats.errors || 0) + 1;
+        saveState(cfg.name, state);
+        log(`轮询异常（${Math.round(backoff / 1000)}s 后重试）：${err.message}`);
+        if (pollFailures >= 5 && Date.now() - lastSilenceAlertAt > 30 * 60 * 1000) {
+          lastSilenceAlertAt = Date.now();
+          sendAlert(cfg, {
+            level: 'warning',
+            title: `WePivot 连接「${cfg.name}」连续 ${pollFailures} 次异常`,
+            message: err.message,
+            key: `poll_fail:${cfg.name}`
+          });
+        }
+        await sleep(backoff);
+        backoff = Math.min(backoff * 2, cfg.poll.max_backoff_ms);
+      }
+    }
+  };
+
+  return {
+    cfg,
+    api,
+    state,
+    log,
+    refreshRulesIfNeeded,
+    recoverStale: () => recoverStaleRuns(api, cfg, state, log),
+    runSync,
+    handleTaskDispatch,
+    handleRunRetry,
+    runLongPollingFallback
+  };
+}
+
+/**
+ * 启动常驻守护：
+ * - 所有 Profile 共享全局并发 Semaphore（max_concurrent_agents，默认 3）
+ * - 共享相同 domain + token 的多项目 Profile 合并复用 1 条 SSE 长连接
+ */
+async function runDaemons(configs) {
+  const globalCfg = loadGlobalConfig();
+  const maxConcurrent = Number(globalCfg.max_concurrent_agents) || 3;
+  const semaphore = getGlobalSemaphore(maxConcurrent);
+  const nodeId = getNodeId();
+  const ctx = { stopping: false };
+  const sseClients = [];
+  const lockedProfiles = [];
+
+  const stop = () => {
+    if (ctx.stopping) return;
+    ctx.stopping = true;
+    for (const client of sseClients) client.stop();
+    const killed = killAgentProcesses();
+    process.stdout.write(
+      `\n[${stamp()}] 收到退出信号，正在停止守护进程${killed ? `（已终止 ${killed} 个运行中的 Agent）` : ''}...\n`
+    );
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+
+  // 为每个 Profile 获取单实例锁并初始化 worker
+  const workers = [];
+  for (const cfg of configs) {
+    const lock = acquireLock(cfg.name);
+    if (!lock.ok) {
+      logger(cfg.name)(`已有 daemon 在运行（pid=${lock.pid}），跳过该连接`);
+      continue;
+    }
+    lockedProfiles.push(cfg.name);
+    const worker = createProfileWorker(cfg, semaphore);
+    worker.log(`启动（node=${nodeId}，全局最大并发=${maxConcurrent}）：${cfg.domain} → ${cfg.inbox_dir}`);
+    await worker.recoverStale();
+    await worker.refreshRulesIfNeeded();
+    workers.push(worker);
+  }
+
+  if (!workers.length) return;
+
+  // 按 (domain, token) 分组：同源同 Token 的所有项目复用同一条 SSE 长连接！
+  const groups = new Map();
+  for (const worker of workers) {
+    const key = `${worker.cfg.domain.replace(/\/+$/, '')}::${worker.cfg.token}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(worker);
+  }
+
+  const groupTasks = [];
+  for (const [, groupWorkers] of groups.entries()) {
+    const primary = groupWorkers[0];
+    const projectUuids = groupWorkers.map((w) => w.cfg.project_uuid).filter(Boolean);
+    const anyAutoAnalysis = groupWorkers.some((w) => w.cfg.auto_analysis && w.cfg.auto_analysis.enabled);
+    const anyAutoImpl = groupWorkers.some((w) => w.cfg.auto_implementation && w.cfg.auto_implementation.enabled);
+    const groupLog = logger(groupWorkers.length > 1 ? `sse:${groupWorkers.length}projects` : primary.cfg.name);
+
+    const routeWorkersForProject = (projectUuid) => {
+      if (!projectUuid) return groupWorkers;
+      const norm = String(projectUuid).replace(/-/g, '').toLowerCase();
+      const matched = groupWorkers.filter(
+        (w) => !w.cfg.project_uuid || String(w.cfg.project_uuid).replace(/-/g, '').toLowerCase() === norm
+      );
+      return matched.length ? matched : [primary];
+    };
+
+    // 定期全量对账循环（保底，SSE 模式下不轮询 /events，仅按 sync_interval_ms 轻量对账）
+    const syncTimer = setInterval(async () => {
+      if (ctx.stopping) return;
+      for (const w of groupWorkers) {
+        try {
+          await w.refreshRulesIfNeeded();
+          await w.runSync();
+        } catch (err) {
+          w.log(`[sync] 定时对账失败：${err.message}`);
+        }
+      }
+    }, primary.cfg.sync_interval_ms || 5 * 60 * 1000);
+
+    // 启动即同步一次现有队列
+    for (const w of groupWorkers) {
+      try {
+        await w.runSync();
+      } catch (err) {
+        w.log(`[sync] 首次对账失败：${err.message}`);
+      }
+    }
+
+    let fellBack = false;
+    const sse = new SseClient({
+      domain: primary.cfg.domain,
+      token: primary.cfg.token,
+      nodeId,
+      projectUuids,
+      autoAnalysis: anyAutoAnalysis,
+      autoImplementation: anyAutoImpl,
+      maxConcurrentAgents: maxConcurrent,
+      log: groupLog,
+      onConnected: ({ projects }) => {
+        groupLog(
+          `[sse] 单连接已建立（node=${nodeId}，复用监听 ${projects.length || groupWorkers.length} 个项目：${
+            projects.join(',') || 'all'
+          }）`
+        );
+      },
+      onEvent: (eventName, payload) => {
+        if (eventName === 'task_dispatch') {
+          for (const w of routeWorkersForProject(payload && payload.project_uuid)) {
+            void w.handleTaskDispatch(payload);
+          }
+        } else if (eventName === 'run_retry') {
+          for (const w of routeWorkersForProject(payload && payload.project_uuid)) {
+            void w.handleRunRetry(payload);
+          }
+        }
+      },
+      onFallback: () => {
+        fellBack = true;
+      }
+    });
+    sseClients.push(sse);
+
+    const task = (async () => {
+      try {
+        const res = await sse.start();
+        if ((fellBack || (res && res.fallback)) && !ctx.stopping) {
+          clearInterval(syncTimer);
+          await Promise.all(groupWorkers.map((w) => w.runLongPollingFallback(ctx)));
+        }
+      } finally {
+        clearInterval(syncTimer);
+      }
+    })();
+
+    groupTasks.push(task);
+  }
+
+  try {
+    await Promise.all(groupTasks);
+  } finally {
+    for (const name of lockedProfiles) releaseLock(name);
+  }
+}
+
+module.exports = { runDaemons, createProfileWorker };
