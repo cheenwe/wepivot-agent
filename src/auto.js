@@ -343,7 +343,7 @@ async function analyzeDemand(api, cfg, state, demand, { cardFile, log = () => {}
       estimated_hours: parsed.estimated_hours,
       proposed_changes: parsed.proposed_changes,
       note: parsed.note || '自动分析完成，等待批准',
-      create_document: false
+      create_document: true
     });
     if (parsed.estimated_hours) {
       try {

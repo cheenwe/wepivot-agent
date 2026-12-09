@@ -21,14 +21,14 @@
 4. **严守批准范围**：实施超出 `ai_proposed_changes` 的高风险改造，先 `wepivot_release` 说明原因并重新送审。
 5. **真实测试**：`wepivot_complete_implementation` 前必须真实执行语法检查、单测与前端构建，禁止虚构通过。
 6. **客户视图保护**：`public_note` 会展示给客户，禁止出现源码路径、表结构、密钥、内部排查备注。
-7. **文档版本化**：同主题文档先 `wepivot_documents { action: "list" }` 查重，再 `upsert`（同目录同名覆盖）或 `patch`（指定文档升级 V2/V3），禁止反复新建同名文档。
+7. **文档版本化与双向关联**：`wepivot_submit_analysis` 默认自动在「需求分析文档」目录创建/升级当前任务的分析文档（V1/V2/V3）并建立任务↔文档双向卡片关联，无需再用 `wepivot_documents` 重复建分析文档；人工可能在批准前直接编辑该文档，实施前务必以 `wepivot_get_demand` 返回的最新 `ai_analysis_markdown` / `ai_document` 为准。其它补充/验收文档先 `wepivot_documents { action: "list" }` 查重，再 `upsert` 或 `patch` 升级版本，禁止反复新建同名文档。
 
 ## 阶段对应工具
 
 | 阶段 | 动作 |
 | --- | --- |
-| 待分析 / 打回 | `claim_analysis` → 读上下文 → `submit_analysis` → `documents` → `estimate` |
-| 已批准 | `claim_implementation` → 按清单开发 → 跑测试 → `work_logs` → `complete_implementation` |
+| 待分析 / 打回 | `claim_analysis` → 读上下文 → `submit_analysis`（自动归档到「需求分析文档」并关联任务） → `estimate` |
+| 已批准 | `claim_implementation` → `get_demand` 核对最新批准文档与清单 → 按清单开发 → 跑测试 → `work_logs` → `complete_implementation` |
 
 ## 工时
 

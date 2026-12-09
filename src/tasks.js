@@ -33,16 +33,16 @@ const EDITOR_APPS = {
 const STAGE_ACTIONS = {
   analysis: [
     '1. `wepivot_claim_analysis` 原子认领（409 表示被其他 Agent 抢占，立即跳过）',
-    '2. `wepivot_get_demand` 读取完整上下文：需求描述、截图、附件、退回意见',
+    '2. `wepivot_get_demand` 读取完整上下文：需求描述、截图、附件、退回意见、已有分析文档',
     '3. 附件用 `wepivot_download_attachment` 下载到本地后再解析',
-    '4. 产出分析与拟改造清单，`wepivot_submit_analysis` 送审（进入 awaiting_approval）',
-    '5. 同主题文档先 `wepivot_documents action=list` 查重，再 `upsert` / `patch` 递增版本，禁止重复建同名文档',
+    '4. 产出分析与拟改造清单，`wepivot_submit_analysis` 送审（进入 awaiting_approval，并默认自动归档/升级到项目「需求分析文档」目录且双向关联当前任务）',
+    '5. 仅在需要补充其它架构/验收文档时才调用 `wepivot_documents`，并先 `action=list` 查重再 `upsert`/`patch` 递增版本，禁止重复建同名文档',
     '6. `wepivot_estimate` 回填预估工时',
     '7. 未批准前严禁改代码；中断必须先 `wepivot_release`'
   ],
   implementation: [
     '1. `wepivot_claim_implementation` 原子认领（409 立即跳过）',
-    '2. 核对 `ai_approval_note` / `ai_analysis_markdown` / `ai_proposed_changes`，严格按批准清单实施',
+    '2. 先 `wepivot_get_demand` 核对最新 `ai_approval_note` / `ai_analysis_markdown`（若人工在文档库修改过，以最新文档内容为准）与 `ai_proposed_changes`，严格按批准清单实施',
     '3. 真实执行语法检查、单测、前端构建，禁止虚构通过',
     '4. 超出批准范围的高风险改造：先 `wepivot_release` 并说明原因重新送审',
     '5. `wepivot_work_logs` 登记实际工时',
