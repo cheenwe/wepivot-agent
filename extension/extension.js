@@ -16,6 +16,26 @@ let statusItem = null;
 let timer = null;
 let extContext = null;
 
+/** 人工审批密钥在编辑器安全存储中的 key（按连接名区分） */
+function approverKey(profile) {
+  return `wepivot.approverToken.${profile}`;
+}
+
+/**
+ * 读取人工审批密钥（approver 角色）：
+ * 1) 设置项 wepivot.approverToken（可在设置界面直接改）
+ * 2) 编辑器安全存储（「WePivot: 设置人工审批密钥」命令写入）
+ */
+async function getApproverToken(profile) {
+  const fromSettings = String(
+    vscode.workspace.getConfiguration('wepivot').get('approverToken') || ''
+  ).trim();
+  if (fromSettings) return fromSettings;
+  if (!extContext || !extContext.secrets) return '';
+  const stored = await extContext.secrets.get(approverKey(profile));
+  return String(stored || '').trim();
+}
+
 function coreDir() {
   const cfg = vscode.workspace.getConfiguration('wepivot').get('coreDir');
   if (cfg && fs.existsSync(path.join(cfg, 'bin', 'wepivot.js'))) return cfg;
@@ -1074,7 +1094,7 @@ function renderDetail(profile, demand, card, ctx = {}) {
   }
   ${
     !isDone && String(demand.ai_stage) === 'awaiting_approval'
-      ? '<div class="hint">请在下方「人工评审」输入评审意见/修改建议，然后点击批准或驳回重析；审批密钥只存编辑器安全存储，AI 无法读取或代操作。</div>'
+      ? '<div class="hint">请在下方「人工评审」输入评审意见/修改建议，然后点击批准或驳回重析；审批密钥可用设置项 wepivot.approverToken，或用命令「WePivot: 设置人工审批密钥」存入安全存储。</div>'
       : ''
   }
   ${
@@ -1459,6 +1479,20 @@ function activate(context) {
   register('wepivot.setApproverToken', async () => {
     const profile = resolveProfile();
     if (!profile) return commandSetup();
+    const cfg = vscode.workspace.getConfiguration('wepivot');
+    if (String(cfg.get('approverToken') || '').trim()) {
+      const pick = await vscode.window.showWarningMessage(
+        '人工审批密钥已由设置项 wepivot.approverToken 提供，请直接在设置中修改',
+        '打开设置'
+      );
+      if (pick === '打开设置') {
+        await vscode.commands.executeCommand(
+          'workbench.action.openSettings',
+          'wepivot.approverToken'
+        );
+      }
+      return;
+    }
     const current = await getApproverToken(profile);
     const value = await vscode.window.showInputBox({
       title: `设置「${profile}」人工审批密钥`,
@@ -1470,9 +1504,17 @@ function activate(context) {
     });
     if (!value || !value.trim()) return;
     await extContext.secrets.store(approverKey(profile), value.trim());
-    vscode.window.showInformationMessage(
-      '审批密钥已保存到编辑器安全存储（不写入项目文件，AI 无法读取）'
+    const pick = await vscode.window.showInformationMessage(
+      '审批密钥已保存到编辑器安全存储（不写入项目文件，AI 无法读取）',
+      '改到设置里'
     );
+    if (pick === '改到设置里') {
+      await cfg.update('approverToken', value.trim(), vscode.ConfigurationTarget.Global);
+      await extContext.secrets.delete(approverKey(profile));
+      vscode.window.showInformationMessage(
+        '审批密钥已写入设置项 wepivot.approverToken（明文保存，后续可在设置里直接改）'
+      );
+    }
   });
   register('wepivot.toggleAuto', async () => {
     const profile = resolveProfile();

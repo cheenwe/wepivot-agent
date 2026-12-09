@@ -2,7 +2,7 @@
   "name": "wepivot-agent",
   "displayName": "wepivot-agent",
   "description": "按窗口绑定 WePivot 项目与 Agent Token：后台监控需求、分发任务卡片，并通过 MCP 让 Agent 直接认领与回传",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "publisher": "cheenwe",
   "license": "UNLICENSED",
   "engines": {
@@ -116,6 +116,12 @@
           "type": "boolean",
           "default": true,
           "description": "绑定连接后自动写入本窗口的 MCP 配置（.trae/mcp.json、.cursor/mcp.json 或 .vscode/mcp.json）"
+        },
+        "wepivot.approverToken": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "markdownDescription": "人工审批密钥（平台「AI Agent Token」中角色为「仅人工审批」的 `wpat_...`）。填写后插件内的「批准 / 驳回重析」直接使用该密钥，优先于「WePivot: 设置人工审批密钥」命令保存的安全存储值。"
         }
       }
     },
