@@ -17,6 +17,7 @@ class SseClient {
     maxConcurrentAgents = 3,
     onEvent = () => {},
     onConnected = () => {},
+    onKeepalive = () => {},
     onFallback = () => {},
     log = () => {}
   }) {
@@ -29,6 +30,7 @@ class SseClient {
     this.maxConcurrentAgents = Number(maxConcurrentAgents) || 3;
     this.onEvent = onEvent;
     this.onConnected = onConnected;
+    this.onKeepalive = onKeepalive;
     this.onFallback = onFallback;
     this.log = log;
 
@@ -171,7 +173,12 @@ class SseClient {
           if (line === '') {
             flushEvent();
           } else if (line.startsWith(':')) {
-            // keepalive 注释帧，静默保活
+            // keepalive 注释帧：通知本地守护刷新轻量心跳时间
+            try {
+              this.onKeepalive();
+            } catch (_err) {
+              /* ignore */
+            }
           } else if (line.startsWith('event:')) {
             eventName = line.slice(6).trim() || 'message';
           } else if (line.startsWith('data:')) {

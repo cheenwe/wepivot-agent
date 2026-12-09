@@ -490,6 +490,22 @@ async function runDaemons(configs) {
     }
 
     let fellBack = false;
+    let lastHeartbeatWriteAt = 0;
+    const touchLocalHeartbeat = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastHeartbeatWriteAt < 45 * 1000) return;
+      lastHeartbeatWriteAt = now;
+      const iso = new Date(now).toISOString();
+      for (const w of groupWorkers) {
+        w.state.heartbeat_at = iso;
+        try {
+          saveState(w.cfg.name, w.state);
+        } catch (_err) {
+          /* ignore */
+        }
+      }
+    };
+
     const sse = new SseClient({
       domain: primary.cfg.domain,
       token: primary.cfg.token,
@@ -500,11 +516,15 @@ async function runDaemons(configs) {
       maxConcurrentAgents: maxConcurrent,
       log: groupLog,
       onConnected: ({ projects }) => {
+        touchLocalHeartbeat(true);
         groupLog(
           `[sse] 单连接已建立（node=${nodeId}，复用监听 ${projects.length || groupWorkers.length} 个项目：${
             projects.join(',') || 'all'
           }）`
         );
+      },
+      onKeepalive: () => {
+        touchLocalHeartbeat(false);
       },
       onEvent: (eventName, payload) => {
         if (eventName === 'task_dispatch') {

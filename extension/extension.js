@@ -68,6 +68,7 @@ function resolveProfile() {
   if (configured) return configured;
   const root = workspaceRoot();
   const candidates = [
+    path.join(root, '.wepivot.json'),
     path.join(root, 'wepivot.config.json'),
     path.join(root, '.wepivot', 'workspace.json'),
     path.join(root, '.vscode', 'settings.json')
@@ -520,13 +521,59 @@ async function commandSyncNow() {
 }
 
 async function commandOpenLog() {
-  const file = path.join(os.homedir(), '.wepivot', 'logs', 'daemon.log');
+  const profile = resolveProfile();
+  const candidates = [];
+  const globalLog = path.join(os.homedir(), '.wepivot', 'logs', 'daemon.log');
+  if (fs.existsSync(globalLog)) {
+    candidates.push({ label: 'daemon.log（守护进程总日志）', description: globalLog, file: globalLog });
+  }
+  if (profile) {
+    const safe = String(profile).replace(/[^\w.-]+/g, '_');
+    const rtLogsDir = path.join(os.homedir(), '.wepivot', 'runtime', safe, 'logs');
+    if (fs.existsSync(rtLogsDir)) {
+      const files = fs
+        .readdirSync(rtLogsDir)
+        .filter((f) => f.endsWith('.log'))
+        .map((f) => {
+          const full = path.join(rtLogsDir, f);
+          const stat = fs.statSync(full);
+          return { name: f, full, mtime: stat.mtimeMs };
+        })
+        .sort((a, b) => b.mtime - a.mtime)
+        .slice(0, 15);
+      for (const f of files) {
+        candidates.push({ label: f.name, description: `runtime/${safe}/logs`, file: f.full });
+      }
+    }
+  }
+  if (!candidates.length) {
+    vscode.window.showWarningMessage(`暂无日志：${globalLog}`);
+    return;
+  }
+  let targetFile = candidates[0].file;
+  if (candidates.length > 1) {
+    const picked = await vscode.window.showQuickPick(candidates, { title: '选择要查看的日志' });
+    if (!picked) return;
+    targetFile = picked.file;
+  }
   try {
-    const doc = await vscode.workspace.openTextDocument(file);
+    const doc = await vscode.workspace.openTextDocument(targetFile);
     await vscode.window.showTextDocument(doc, { preview: false });
   } catch (_err) {
-    vscode.window.showWarningMessage(`暂无日志：${file}`);
+    vscode.window.showWarningMessage(`打开日志失败：${targetFile}`);
   }
+}
+
+async function commandOpenMonitor() {
+  const profile = resolveProfile();
+  const status = await fetchStatus(profile);
+  const domain = (status && status.domain) || '';
+  if (!domain) {
+    vscode.window.showWarningMessage('请先配置或绑定 WePivot 连接');
+    return;
+  }
+  const url = `${String(domain).replace(/\/+$/, '')}/app/ai-monitor`;
+  vscode.env.openExternal(vscode.Uri.parse(url));
 }
 
 // ===== 侧边栏：任务树 / 连接树 =====
@@ -915,6 +962,34 @@ function renderDetail(profile, demand, card, ctx = {}) {
   const kv = (label, value) =>
     `<div class="kv"><span>${esc(label)}</span><b>${esc(value === null || value === undefined || value === '' ? '-' : value)}</b></div>`;
 
+  const isDone =
+    demand.status_category === 'done' || ['done', 'closed'].includes(String(demand.status || ''));
+  const aiDocHtml = demand.ai_document
+    ? `<div class="rejected-banner" style="border-left-color: var(--vscode-textLink-foreground); background: rgba(59,130,246,0.08);">
+        <b>需求分析文档：</b>${esc(demand.ai_document.title || '需求分析')}（V${esc(
+        demand.ai_document.current_version_number || 1
+      )} · ${esc(demand.ai_document.folder_name || '需求分析文档')}）
+        ${
+          demand.ai_document.url
+            ? `<button class="secondary" style="margin-left:8px" data-action="openUrl" data-url="${esc(
+                demand.ai_document.url
+              )}">打开文档库</button>`
+            : ''
+        }
+      </div>`
+    : '';
+  const priorFiles =
+    demand.ai_artifacts && Array.isArray(demand.ai_artifacts.all_files_changed) && demand.ai_artifacts.all_files_changed.length
+      ? demand.ai_artifacts.all_files_changed
+      : demand.ai_artifacts && Array.isArray(demand.ai_artifacts.files_changed)
+        ? demand.ai_artifacts.files_changed
+        : [];
+  const implArtifactsHtml = priorFiles.length
+    ? `<div class="muted" style="margin-top:6px;">前序修改文件（${priorFiles.length}）：${priorFiles
+        .map((f) => `<code>${esc(f)}</code>`)
+        .join('、')}${demand.ai_artifacts && demand.ai_artifacts.branch ? ` · 分支 <code>${esc(demand.ai_artifacts.branch)}</code>` : ''}</div>`
+    : '';
+
   return `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8" />
 <style>
@@ -976,42 +1051,42 @@ function renderDetail(profile, demand, card, ctx = {}) {
     <button class="primary" data-action="refresh">刷新</button>
     <button class="secondary" data-action="openCard">打开任务卡片</button>
     ${
-      ['pending_analysis', 'rejected'].includes(String(demand.ai_stage))
+      !isDone && ['pending_analysis', 'rejected'].includes(String(demand.ai_stage))
         ? '<button class="primary" data-action="analyze">开始分析</button>'
         : ''
     }
     ${
-      String(demand.ai_stage) === 'awaiting_approval'
+      !isDone && String(demand.ai_stage) === 'awaiting_approval'
         ? '<button class="primary" data-action="approve">批准（人工确认）</button><button class="danger" data-action="reject">驳回重新分析</button>'
         : ''
     }
     ${
-      String(demand.ai_stage) === 'approved'
+      !isDone && String(demand.ai_stage) === 'approved'
         ? '<button class="primary" data-action="implement">开始实施（AI）</button><button class="danger" data-action="reject">撤回并驳回重析</button>'
         : ''
     }
     ${ctx.boardUrl ? '<button class="secondary" data-action="openPlatform">在平台打开</button>' : ''}
   </div>
   ${
-    ['pending_analysis', 'rejected'].includes(String(demand.ai_stage))
+    !isDone && ['pending_analysis', 'rejected'].includes(String(demand.ai_stage))
       ? '<div class="hint">开始分析会先认领需求，再调用本地 Agent 只读分析并自动提交送审。</div>'
       : ''
   }
   ${
-    String(demand.ai_stage) === 'awaiting_approval'
+    !isDone && String(demand.ai_stage) === 'awaiting_approval'
       ? '<div class="hint">请在下方「人工评审」输入评审意见/修改建议，然后点击批准或驳回重析；审批密钥只存编辑器安全存储，AI 无法读取或代操作。</div>'
       : ''
   }
   ${
-    String(demand.ai_stage) === 'rejected'
+    !isDone && String(demand.ai_stage) === 'rejected'
       ? `<div class="rejected-banner"><b>已驳回，等待 AI 重新分析</b>${
           demand.ai_approval_note ? `<div style="margin-top:4px;white-space:pre-wrap;">修改意见：${esc(demand.ai_approval_note)}</div>` : ''
         }</div>`
       : ''
   }
   ${
-    String(demand.ai_stage) === 'approved'
-      ? '<div class="hint">开始实施会认领需求，并按已批准改造清单在项目目录中真实修改代码、跑语法检查与测试，通过后才回传平台。</div>'
+    !isDone && String(demand.ai_stage) === 'approved'
+      ? '<div class="hint">开始实施会认领需求，并按已批准改造清单在独立 git worktree 中真实修改代码、跑语法检查与测试，通过后才回传平台。</div>'
       : ''
   }
 
@@ -1025,6 +1100,8 @@ function renderDetail(profile, demand, card, ctx = {}) {
     ${kv('创建时间', fmtTime(demand.created_at))}
     ${kv('认领人', demand.ai_claimed_by)}
   </div>
+
+  ${aiDocHtml}
 
   ${section(
     '需求描述',
@@ -1042,7 +1119,7 @@ function renderDetail(profile, demand, card, ctx = {}) {
   )}
   ${section('拟改造清单', changesHtml)}
   ${
-    ['awaiting_approval', 'approved'].includes(String(demand.ai_stage))
+    !isDone && ['awaiting_approval', 'approved'].includes(String(demand.ai_stage))
       ? `<section class="review-box"><h2>人工评审（提出意见 / 批准 / 驳回重析）</h2>
           <textarea id="reviewNote" rows="3" placeholder="输入评审意见、修改建议或驳回原因（批准或驳回均会传给 Agent）…">${esc(
             demand.ai_approval_note || ''
@@ -1070,8 +1147,20 @@ function renderDetail(profile, demand, card, ctx = {}) {
   )}
   ${section(
     '实施结果',
-    demand.ai_implementation_summary ? `<div class="body">${esc(demand.ai_implementation_summary)}</div>` : ''
+    demand.ai_implementation_summary
+      ? `<div class="body">${esc(demand.ai_implementation_summary)}</div>${implArtifactsHtml}`
+      : implArtifactsHtml
   )}
+  ${
+    !isDone && String(demand.ai_stage) === 'completed'
+      ? `<section class="review-box"><h2>待验证补充完善（AI 将结合前序修改记录继续分析与实施）</h2>
+          <textarea id="reviewNote" rows="3" placeholder="填写验证发现的问题或继续完善要求，提交后 AI 将结合前序已修改文件重新分析…"></textarea>
+          <div class="toolbar">
+            <button class="primary" data-action="reject">提交意见并让 AI 继续完善</button>
+          </div>
+        </section>`
+      : ''
+  }
   ${section('评论与动态', eventsHtml)}
 
   <script>
@@ -1465,6 +1554,7 @@ function activate(context) {
   register('wepivot.syncNow', commandSyncNow);
   register('wepivot.showQueue', commandShowQueue);
   register('wepivot.openLog', commandOpenLog);
+  register('wepivot.openMonitor', commandOpenMonitor);
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(async (event) => {
