@@ -160,7 +160,7 @@ function buildSafeSpawnSpec(rawCommand, { promptFile, overrideModel } = {}) {
   // 若指定了 overrideModel 且原命令未带 --model，则追加
   if (overrideModel && !detectedModel) {
     const baseBin = path.basename(bin).toLowerCase();
-    if (['claude', 'cursor-agent', 'codex'].includes(baseBin)) {
+    if (['claude', 'cursor-agent', 'codex', 'agy'].includes(baseBin)) {
       args.push('--model', String(overrideModel));
     }
   }

@@ -74,6 +74,7 @@ function help() {
   wepivot auto [--on|--off] [--command "<cmd>"] [--workspace <dir>] [--detect]
   wepivot auto --id <id>                      对单条需求执行一次自动分析
   wepivot auto --implementation on|off [--impl-command "<cmd>"] [--impl-workspace <dir>]
+  wepivot auto --on --cli <agy|cursor-agent|claude|codex>   切换自动执行所用的 Agent CLI
                [--impl-timeout <分钟>] [--impl-max-attempts <次数>] [--impl-verify "<cmd1>;;<cmd2>"]
                                              自动实施（真实改代码，默认关闭）
   wepivot implement --id <id>                 对单条已批准需求立即执行一次实施
@@ -326,7 +327,7 @@ async function cmdRules(flags) {
 function detectAgents() {
   const { execFileSync } = require('child_process');
   const found = [];
-  for (const bin of ['cursor-agent', 'claude', 'codex']) {
+  for (const bin of ['cursor-agent', 'claude', 'codex', 'agy']) {
     try {
       execFileSync('sh', ['-c', `command -v ${bin}`], { stdio: 'ignore' });
       found.push(bin);
@@ -370,6 +371,8 @@ function recommendedCommand(bin) {
   }
   if (bin === 'claude') return 'claude -p';
   if (bin === 'codex') return 'codex exec -';
+  // agy 的 -p 只接受紧跟其后的参数作为 prompt，需用 sh 从 stdin 读取后再传入
+  if (bin === 'agy') return `sh -c 'agy --mode plan -p "$(cat)"'`;
   return '';
 }
 
@@ -378,6 +381,8 @@ function recommendedImplementCommand(bin) {
   if (bin === 'cursor-agent') return 'cursor-agent -p --trust';
   if (bin === 'claude') return 'claude -p --permission-mode acceptEdits';
   if (bin === 'codex') return 'codex exec --full-auto -';
+  if (bin === 'agy')
+    return `sh -c 'agy --mode accept-edits --dangerously-skip-permissions -p "$(cat)"'`;
   return '';
 }
 
@@ -474,7 +479,7 @@ async function cmdAuto(flags) {  const cfg = requireConfig(loadCfg(flags));
         console.log(`  ${bin} → wepivot auto --on --command '${recommendedCommand(bin)}'`);
       }
     } else {
-      console.log('未检测到可无头执行的 Agent CLI（cursor-agent / claude / codex）');
+      console.log('未检测到可无头执行的 Agent CLI（cursor-agent / claude / codex / agy）');
     }
     const editors = detectEditors();
     if (editors.length) {
@@ -509,7 +514,7 @@ async function cmdAuto(flags) {  const cfg = requireConfig(loadCfg(flags));
     raw.max_concurrent_agents = Math.max(Number(flags['max-concurrent']) || 3, 1);
   }
 
-  if (flags.on || flags.off || flags.command || flags.workspace || flags.model || flags.timeout || flags['max-concurrent'] || implTouched) {
+  if (flags.on || flags.off || flags.command || flags.workspace || flags.model || flags.timeout || flags['max-concurrent'] || flags.cli || implTouched) {
     if (flags.on) auto.enabled = true;
     if (flags.off) auto.enabled = false;
     if (flags.command) auto.command = String(flags.command);
@@ -519,6 +524,16 @@ async function cmdAuto(flags) {  const cfg = requireConfig(loadCfg(flags));
       profile.workspace = auto.workspace;
     }
     if (flags.timeout) auto.timeout_minutes = Number(flags.timeout);
+    if (flags.cli) {
+      const bin = String(flags.cli);
+      const analysisCmd = recommendedCommand(bin);
+      if (!analysisCmd) throw new Error(`不支持的 --cli：${bin}（可选 agy / cursor-agent / claude / codex）`);
+      auto.command = analysisCmd;
+      if (impl.enabled || implTouched) {
+        const implCmd = recommendedImplementCommand(bin);
+        if (implCmd) impl.command = implCmd;
+      }
+    }
     if (auto.enabled && !auto.command) {
       const fallback = detectAgents()[0];
       if (fallback) auto.command = recommendedCommand(fallback);

@@ -97,6 +97,8 @@ node bin/wepivot.js queue --profile <连接名>
 - 解析顺序：`--profile` > 环境变量 `WEPIVOT_PROFILE` > 窗口绑定文件 > 默认连接 > 第一个连接。
 - 窗口绑定文件（按优先级）：`<项目>/wepivot.config.json`、`<项目>/.wepivot/workspace.json`、`<项目>/.vscode/settings.json` 的 `wepivot.profile`。
 - 每个连接的状态、队列、收件箱互相隔离：`~/.wepivot/state-<name>.json`、`inbox/<name>/`。
+- 多项目并行时：每个项目一个连接 + 项目内 `wepivot.config.json` 绑定，编辑器 MCP 配置里显式写 `--profile <连接名>`，
+  不要让多个项目共用全局默认连接（否则会串项目）；每个连接可用 `wepivot daemon --profile <连接名>` 各跑一个守护进程。
 - 常用命令：
 
 ```bash
@@ -131,6 +133,10 @@ wepivot daemon --stop                # 停止全部连接
 # 查看可用 Agent CLI 与推荐命令
 wepivot auto --detect
 
+# 一键切换执行器（自动写入只读/可写两套推荐命令）：agy / cursor-agent / claude / codex
+wepivot auto --on --cli agy
+wepivot auto --implementation on --cli agy
+
 # 开启（示例：Cursor CLI 只读 plan 模式）
 wepivot auto --on \
   --command 'cursor-agent -p --mode plan --trust "$(cat {prompt})"' \
@@ -152,6 +158,9 @@ wepivot auto --status --json
 - **失败重试**：同一条需求最多自动重试 2 次，仍失败则标记 `gave_up`，避免反复消耗额度；
 - **串行执行**：同一连接同一时间只跑一个分析，避免并发抢占与互相覆盖；
 - **日志**：`~/.wepivot/logs/auto-<连接名>-<需求ID>.log`，提示词在 `~/.wepivot/auto/<连接名>-<需求ID>.md`。
+- **agy 适配**：`agy` 的 `-p` 只把紧随其后的参数当 prompt（不支持直接从 stdin 读），因此推荐命令用 sh 包装：
+  `sh -c 'agy --mode plan -p "$(cat)"'`，实施用 `sh -c 'agy --mode accept-edits --dangerously-skip-permissions -p "$(cat)"'`；
+  `wepivot auto --on --cli agy` 会自动写入，无需手写引号。
 
 > 存量连接开启自动分析后需重启后台监控（`wepivot daemon --stop && wepivot daemon`，或
 > `wepivot service install` 重载）才生效；编辑器扩展里的「切换自动分析」会自动重启监控。
@@ -210,9 +219,11 @@ wepivot implement --id 23
 | 实施多次失败已放弃 | 错误 |
 | 轮询连续失败 ≥3 次 | 警告 |
 | Token 401/403 | 错误 |
+| 任务被指定给其他 Agent，本 Agent 认领被拒（409 `preferred_agent`） | 警告 |
 | 90 分钟无任何平台事件（仍在正常轮询） | 信息 |
 
-同类提醒默认 10 分钟内只发一次（`notify.min_interval_minutes`）。命令行查看：
+同类提醒默认 10 分钟内只发一次（`notify.min_interval_minutes`）；「被指定其他 Agent 无法认领」告警按
+`任务号 + 被指定 Agent` 跨进程 6 小时去重，避免守护进程轮询时反复弹窗。命令行查看：
 
 ```bash
 wepivot alerts            # 最近 20 条提醒

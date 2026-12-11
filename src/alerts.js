@@ -45,7 +45,8 @@ function sendAlert(cfg, alert) {
     level,
     title,
     message,
-    demand_id: alert.demand_id || null
+    demand_id: alert.demand_id || null,
+    key
   };
 
   try {
@@ -80,4 +81,16 @@ function readAlerts(profile, { limit = 20 } = {}) {
   }
 }
 
-module.exports = { sendAlert, readAlerts, alertsFile };
+/**
+ * 同类提醒在时间窗内是否已发过（跨进程生效：读 jsonl 历史）
+ */
+function recentAlert(profile, key, minutes = 360) {
+  if (!key) return null;
+  const windowMs = Math.max(Number(minutes) || 0, 0) * 60 * 1000;
+  if (!windowMs) return null;
+  const since = Date.now() - windowMs;
+  const rows = readAlerts(profile, { limit: 200 });
+  return rows.find((item) => item.key === key && Date.parse(item.at) >= since) || null;
+}
+
+module.exports = { sendAlert, readAlerts, recentAlert, alertsFile };

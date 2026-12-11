@@ -2,6 +2,7 @@
 'use strict';
 
 const BASE_PATH = '/api/open/agent';
+const { sendAlert, recentAlert } = require('./alerts');
 
 class ApiError extends Error {
   constructor(message, status, body) {
@@ -15,6 +16,7 @@ class ApiError extends Error {
 class WepivotApi {
   constructor(cfg) {
     if (!cfg.domain || !cfg.token) throw new ApiError('缺少 domain / token', 0, null);
+    this.cfg = cfg;
     this.base = cfg.domain.replace(/\/+$/, '');
     this.token = cfg.token;
   }
@@ -84,6 +86,29 @@ class WepivotApi {
     });
   }
 
+  // 认领被“已指定其他 Agent”拦下时：写提醒队列 + macOS 桌面通知（跨进程 6 小时去重）
+  async claim(urlPath, id, payload, stageLabel) {
+    try {
+      return await this.request('POST', urlPath, { body: payload });
+    } catch (err) {
+      const preferred = err && err.body && err.body.preferred_agent;
+      if (err && err.status === 409 && preferred) {
+        const profile = (this.cfg && this.cfg.name) || 'default';
+        const key = `claim-blocked:${id}:${preferred}`;
+        if (!recentAlert(profile, key, 360)) {
+          sendAlert(this.cfg, {
+            level: 'warning',
+            title: 'WePivot 任务无法认领',
+            message: `#${id} 已指定由「${preferred}」推进，本 Agent 无法认领（${stageLabel}）。请到平台把“指定 Agent”改为本项目 Agent，或清空指定。`,
+            demand_id: id,
+            key
+          });
+        }
+      }
+      throw err;
+    }
+  }
+
   // ---- 需求 ----
   async listDemands(stage) {
     const data = await this.request('GET', '/demands', { query: { stage } });
@@ -96,7 +121,7 @@ class WepivotApi {
   }
 
   claimAnalysis(id, payload = {}) {
-    return this.request('POST', `/demands/${id}/claim_analysis`, { body: payload });
+    return this.claim('/demands/' + id + '/claim_analysis', id, payload, '分析');
   }
 
   submitAnalysis(id, payload) {
@@ -108,7 +133,7 @@ class WepivotApi {
   }
 
   claimImplementation(id, payload = {}) {
-    return this.request('POST', `/demands/${id}/claim_implementation`, { body: payload });
+    return this.claim(`/demands/${id}/claim_implementation`, id, payload, '实施');
   }
 
   workLogs(id, payload) {
