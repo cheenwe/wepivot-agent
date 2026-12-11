@@ -148,6 +148,10 @@ class WepivotApi {
     return this.request('POST', `/demands/${id}/release`, { body: { note } });
   }
 
+  renewLease(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/renew_lease`, { body: payload, timeout: 15000 });
+  }
+
   // 人工把任务交给指定执行器（如 trae）推进，Daemon 不再抢占
   handoff(id, payload = {}) {
     return this.request('POST', `/demands/${id}/handoff`, { body: payload });
@@ -178,8 +182,16 @@ class WepivotApi {
     return this.request('POST', '/runs', { body: payload, timeout: 15000 });
   }
 
+  pushRunLogs(runId, payload = {}) {
+    return this.request('POST', `/runs/${encodeURIComponent(runId)}/logs`, { body: payload, timeout: 8000 });
+  }
+
   retryRun(runId, payload = {}) {
     return this.request('POST', `/runs/${encodeURIComponent(runId)}/retry`, { body: payload });
+  }
+
+  cancelRun(runId, payload = {}) {
+    return this.request('POST', `/runs/${encodeURIComponent(runId)}/cancel`, { body: payload });
   }
 
   interveneNote(id, payload = {}) {

@@ -28,6 +28,9 @@ const AUTO_DEFAULTS = {
   command: '',
   workspace: '',
   model: '',
+  fast_model: '',
+  reasoning_model: '',
+  fallback_models: [],
   timeout_minutes: 20
 };
 
@@ -37,9 +40,15 @@ const AUTO_IMPL_DEFAULTS = {
   command: '',
   workspace: '',
   model: '',
+  fast_model: '',
+  reasoning_model: '',
+  fallback_models: [],
   base_branch: '',
   use_worktree: true,
   auto_push: false,
+  auto_pr: false,
+  worktree_links: [],
+  setup_commands: [],
   timeout_minutes: 60,
   max_attempts: 2,
   max_verify_repairs: 2,
@@ -285,8 +294,25 @@ function mergeRepoContract(cfg, contract) {
           ? Number(contract.implementation.max_attempts)
           : out.auto_implementation.max_attempts,
       auto_push:
-        out.auto_implementation.auto_push || Boolean(contract.implementation.auto_push)
+        out.auto_implementation.auto_push || Boolean(contract.implementation.auto_push),
+      auto_pr:
+        out.auto_implementation.auto_pr || Boolean(contract.implementation.auto_pr),
+      worktree_links:
+        (out.auto_implementation.worktree_links && out.auto_implementation.worktree_links.length)
+          ? out.auto_implementation.worktree_links
+          : Array.isArray(contract.implementation.worktree_links)
+            ? contract.implementation.worktree_links.filter(Boolean)
+            : [],
+      setup_commands:
+        (out.auto_implementation.setup_commands && out.auto_implementation.setup_commands.length)
+          ? out.auto_implementation.setup_commands
+          : Array.isArray(contract.implementation.setup_commands)
+            ? contract.implementation.setup_commands.filter(Boolean)
+            : []
     };
+  }
+  if (contract.policy && typeof contract.policy === 'object') {
+    out.policy = deepMerge(out.policy || {}, contract.policy);
   }
   out.repo_contract = contract._contract_path;
   return out;

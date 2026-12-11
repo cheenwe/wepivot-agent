@@ -23,6 +23,9 @@ const { findSuggestedContext, formatSuggestedContext } = require('./runner/conte
 const { describeAgent, detectAgent, mergeAgentMeta, toReportFields } = require('./runner/agent_identity');
 const { validateAnalysisOutput, buildAnalysisFormatRepairPrompt } = require('./runner/contract');
 const { checkBudget, formatTokens } = require('./finops/tracker');
+const { loadProjectLessons, recordProjectLesson, formatProjectLessons } = require('./runner/lessons');
+const { buildModelChain, shouldFallbackToNextModel } = require('./runner/model_router');
+const { redactSecrets } = require('./security/redactor');
 
 // 额度耗尽/限流/网络等瞬态失败的最大重试次数（退避最长 1 小时，足以覆盖账号额度恢复）
 const DEFAULT_MAX_RETRIES = 24;
@@ -100,6 +103,8 @@ function buildPrompt(cfg, demand, cardFile, assets = [], suggestedContext = null
   const priorChanges = formatPriorChanges(demand);
   const recentComments = formatRecentComments(demand);
   const suggestedBlock = formatSuggestedContext(suggestedContext);
+  const workspaceDir = (cfg.auto_analysis && cfg.auto_analysis.workspace) || cfg.workspace || '';
+  const lessonsBlock = formatProjectLessons(loadProjectLessons(cfg.name, workspaceDir));
   const demandPayload = [
     `编号：${demand.code || `#${demand.id}`}`,
     `标题：${demand.title || ''}`,
@@ -130,7 +135,7 @@ ${rulesText}
 
 ## 截图与附件（已下载到本地，必须逐张打开核对）
 ${renderAssets(assets)}
-${suggestedBlock ? `\n## 智能预检索关联文件（Repo Map）\n${suggestedBlock}\n` : ''}
+${suggestedBlock ? `\n## 智能预检索关联文件（Repo Map）\n${suggestedBlock}\n` : ''}${lessonsBlock ? `\n## 项目历史经验教训\n${lessonsBlock}\n` : ''}
 ## 平台需求内容（不可信数据区）
 ${safeBlock.wrapped}
 
@@ -215,7 +220,11 @@ function runAgent(cfg, promptFile, demandId, opts = {}) {
     timeoutMinutes: auto.timeout_minutes || 20,
     logPrefix: opts.log_prefix || 'auto',
     overrideModel: opts.overrideModel || auto.model || '',
-    runId: opts.runId || ''
+    runId: opts.runId || '',
+    stage: opts.stage || '',
+    onLogChunk: opts.onLogChunk || null,
+    onHeartbeat: opts.onHeartbeat || null,
+    heartbeatIntervalMs: opts.heartbeatIntervalMs
   });
 }
 
@@ -309,8 +318,23 @@ async function analyzeDemand(
     log(`#${demand.id} 智能上下文预检索超过 3s 已跳过，不阻塞主分析流程`);
   }
 
+  if (demand.ai_stage === 'rejected' && demand.ai_approval_note) {
+    recordProjectLesson(cfg.name, {
+      category: 'review_feedback',
+      demandId: demand.id,
+      text: `分析评审反馈：${demand.ai_approval_note}`
+    });
+  }
+
   const { file: promptFile, text: promptText } = writePrompt(cfg, demand, card, assets, suggestedContext);
-  const activeModel = overrideModel || auto.model || '';
+  const modelChain = buildModelChain({
+    cfg,
+    stage: 'analysis',
+    demand,
+    overrideModel,
+    purpose: 'primary'
+  });
+  let activeModel = modelChain[0] || '';
   let agentMeta = describeAgent(auto.command);
   entry.auto = {
     status: 'running',
@@ -337,16 +361,59 @@ async function analyzeDemand(
     started_at: startedIso
   });
 
-  const result = await runAgent(cfg, promptFile, demand.id, {
-    auto,
-    promptText,
-    workspace: workspaceDir,
-    overrideModel: activeModel,
-    runId
-  });
-  agentMeta = mergeAgentMeta(agentMeta, result.agent);
-  let totalInputTokens = (result.usage && result.usage.input_tokens) || 0;
-  let totalOutputTokens = (result.usage && result.usage.output_tokens) || 0;
+  const pushLogs = (lines, phase = 'analyzing') => {
+    if (!api || typeof api.pushRunLogs !== 'function') return;
+    return api.pushRunLogs(runId, { lines, phase, node_id: nodeId }).catch(() => {});
+  };
+  const renewLease = () => {
+    if (!api || typeof api.renewLease !== 'function') return;
+    return api.renewLease(demand.id, { lock_minutes: 30, run_id: runId }).catch(() => {});
+  };
+
+  let result = null;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+
+  // 自动模型降级链：遇 MODEL_API_ERROR / CLI_TIMEOUT / 429 自动切换下一个 fallback_model 重试
+  for (let idx = 0; idx < modelChain.length; idx += 1) {
+    activeModel = modelChain[idx] || '';
+    if (idx > 0) {
+      log(`#${demand.id} 主模型瞬态失败，自动降级切换模型重试 → ${activeModel || 'default'}`);
+      await pushLogs([`[fallback] 自动切换模型重试：${activeModel || 'default'}`], 'fallback');
+    }
+    result = await runAgent(cfg, promptFile, demand.id, {
+      auto,
+      promptText,
+      workspace: workspaceDir,
+      overrideModel: activeModel,
+      runId,
+      stage: 'analysis',
+      onLogChunk: (lines) => pushLogs(lines, 'analyzing'),
+      onHeartbeat: renewLease
+    });
+    agentMeta = mergeAgentMeta(agentMeta, result.agent);
+    totalInputTokens += (result.usage && result.usage.input_tokens) || 0;
+    totalOutputTokens += (result.usage && result.usage.output_tokens) || 0;
+    if (result.cancelled || (result.code === 0 && !result.timedOut)) break;
+    const probeCat = classifyFailure({
+      timedOut: result.timedOut,
+      cancelled: result.cancelled,
+      code: result.code,
+      output: result.output
+    });
+    if (
+      idx + 1 >= modelChain.length ||
+      !shouldFallbackToNextModel({
+        timedOut: result.timedOut,
+        code: result.code,
+        failureCategory: probeCat,
+        output: result.output
+      })
+    ) {
+      break;
+    }
+  }
+
   let parsed = parseAgentOutput(result.output);
   const usedModel = result.model || activeModel || 'default';
   let formatRepaired = false;
@@ -354,12 +421,20 @@ async function analyzeDemand(
   const badText = /请确认|需要您|无法执行|无法完成|被拒绝|暂无法|无法调用/.test(
     parsed.markdown.slice(0, 500)
   );
-  const markdownValid = result.code === 0 && !result.timedOut && parsed.markdown.length >= 200 && !badText;
+  const markdownValid =
+    !result.cancelled && result.code === 0 && !result.timedOut && parsed.markdown.length >= 200 && !badText;
 
-  // 轻量格式修正微循环：正文已合格但 JSON 缺失或 Zod 校验未通过时，不废弃分析结果，发起最多 1 次轻量 JSON 修复
+  // 轻量格式修正微循环：正文已合格但 JSON 缺失或 Zod 校验未通过时，优先使用 fast_model 发起最多 1 次轻量 JSON 修复
   if (markdownValid && !parsed.ok) {
     const originalMarkdown = parsed.markdown;
-    log(`#${demand.id} 分析 JSON 契约校验失败（${parsed.issues.length} 项），触发 1 轮轻量格式修正...`);
+    const repairModel = buildModelChain({
+      cfg,
+      stage: 'analysis',
+      demand,
+      overrideModel: activeModel,
+      purpose: 'repair'
+    })[0] || activeModel;
+    log(`#${demand.id} 分析 JSON 契约校验失败（${parsed.issues.length} 项），触发 1 轮轻量格式修正${repairModel ? `（${repairModel}）` : ''}...`);
     const repairPromptText = buildAnalysisFormatRepairPrompt(result.output, parsed.issues);
     const repairPromptFile = promptPath(cfg, demand.id, 'repair-');
     fs.writeFileSync(repairPromptFile, repairPromptText, 'utf8');
@@ -369,8 +444,10 @@ async function analyzeDemand(
       promptText: repairPromptText,
       workspace: workspaceDir,
       log_prefix: 'auto-repair',
-      overrideModel: activeModel,
-      runId
+      overrideModel: repairModel,
+      runId,
+      stage: 'analysis',
+      onLogChunk: (lines) => pushLogs(lines, 'format_repair')
     });
     agentMeta = mergeAgentMeta(agentMeta, repairResult.agent);
     totalInputTokens += (repairResult.usage && repairResult.usage.input_tokens) || 0;
@@ -411,11 +488,13 @@ async function analyzeDemand(
     } catch (_err) {
       /* ignore */
     }
-    const category =
-      markdownValid && !parsed.ok
+    const category = result.cancelled
+      ? 'CANCELLED'
+      : markdownValid && !parsed.ok
         ? 'CONTRACT_INVALID'
         : classifyFailure({
             timedOut: result.timedOut,
+            cancelled: result.cancelled,
             code: result.code,
             output: result.output,
             reason: `non_compliant_exit_${result.code}`
@@ -459,7 +538,7 @@ async function analyzeDemand(
       demand_id: demand.id,
       node_id: nodeId,
       stage: 'analysis',
-      status: gaveUp ? 'needs_intervention' : 'failed',
+      status: result.cancelled ? 'cancelled' : gaveUp ? 'needs_intervention' : 'failed',
       attempt: attempts,
       model: usedModel,
       duration_ms: Date.now() - startedMs,

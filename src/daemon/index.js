@@ -14,6 +14,8 @@ const { dispatchDemand } = require('../tasks');
 const { ensureRules } = require('../rules');
 const { analyzeDemand, killAgentProcesses } = require('../auto');
 const { implementDemand } = require('../runner/implementer');
+const { cancelRunProcess } = require('../runner/executor');
+const { pruneOrphanWorktrees } = require('../runner/worktree');
 const { sendAlert } = require('../alerts');
 const { getGlobalSemaphore, getNodeId, generateRunId, ensureRuntimeDirs } = require('./scheduler');
 const { checkBudget } = require('../finops/tracker');
@@ -514,6 +516,7 @@ async function runDaemons(configs) {
     lockedProfiles.push(cfg.name);
     const worker = createProfileWorker(cfg, semaphore);
     worker.log(`启动（node=${nodeId}，全局最大并发=${maxConcurrent}）：${cfg.domain} → ${cfg.inbox_dir}`);
+    pruneOrphanWorktrees(cfg.name, cfg.workspace, { log: worker.log });
     await worker.recoverStale();
     await worker.refreshRulesIfNeeded();
     workers.push(worker);
@@ -630,6 +633,10 @@ async function runDaemons(configs) {
           for (const w of routeWorkersForProject(payload && payload.project_uuid)) {
             void w.handleRunRetry(payload);
           }
+        } else if (eventName === 'run_cancel') {
+          const rid = payload && payload.run_id;
+          const killed = cancelRunProcess(rid);
+          groupLog(`[sse] 收到 run_cancel：${rid || '-'}（${killed ? '已发送 SIGTERM 终止进程组' : '本机无该活跃进程'}）`);
         }
       },
       onFallback: () => {

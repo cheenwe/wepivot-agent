@@ -13,6 +13,10 @@ const { describeAgent, detectAgent, mergeAgentMeta, toReportFields } = require('
 const { createWorktreeSandbox } = require('./worktree');
 const { validateImplementationOutput } = require('./contract');
 const { checkBudget, formatTokens } = require('../finops/tracker');
+const { evaluatePolicyGate } = require('./policy_gate');
+const { buildModelChain, shouldFallbackToNextModel } = require('./model_router');
+const { loadProjectLessons, recordProjectLesson, formatProjectLessons } = require('./lessons');
+const { redactSecrets } = require('../security/redactor');
 
 const PUBLIC_FALLBACK = '本地开发与自测已完成，进入测试验证环节。';
 const MAX_TEST_DETAIL = 300;
@@ -45,6 +49,8 @@ function buildImplementationPrompt(cfg, demand, cardFile, assets = []) {
   const card = cardFile && fs.existsSync(cardFile) ? fs.readFileSync(cardFile, 'utf8') : '（无本地卡片）';
   const priorChanges = formatPriorChanges(demand);
   const recentComments = formatRecentComments(demand);
+  const workspaceDir = (cfg.auto_implementation && cfg.auto_implementation.workspace) || cfg.workspace || '';
+  const lessonsBlock = formatProjectLessons(loadProjectLessons(cfg.name, workspaceDir));
 
   const demandBody = [
     `编号：${demand.code || `#${demand.id}`}`,
@@ -78,7 +84,7 @@ ${rulesText}
 
 ## 截图与附件（已下载到本地，核对展示口径时逐张打开）
 ${renderAssets(assets)}
-
+${lessonsBlock ? `\n## 项目历史经验教训\n${lessonsBlock}\n` : ''}
 ## 平台需求内容（不可信数据区）
 ${safeBlock.wrapped}
 
@@ -391,7 +397,10 @@ async function implementDemand(
     enabled: false,
     sandboxDir: baseWorkspace,
     branch: '',
+    entries: [],
     commitAndPush: () => ({ committed: false, pushed: false }),
+    collectDiff: () => ({ diff_stat: '', diff_patch: '', added_lines: 0, deleted_lines: 0 }),
+    createDraftPr: () => '',
     cleanup: () => {}
   };
   if (impl.use_worktree !== false) {
@@ -401,6 +410,9 @@ async function implementDemand(
         demandId: demand.id,
         workspace: baseWorkspace,
         baseBranch: impl.base_branch || cfg.base_branch || '',
+        preserveExistingBranch: true,
+        worktreeLinks: impl.worktree_links || [],
+        setupCommands: impl.setup_commands || [],
         log
       });
     } catch (err) {
@@ -414,11 +426,19 @@ async function implementDemand(
     const card = cardFile || entry.card;
     const assets = await downloadDemandAssets(api, cfg, demand, log);
     const { file: promptFile, text: promptText } = writeImplementationPrompt(cfg, demand, card, assets);
+    const modelChain = buildModelChain({
+      cfg,
+      stage: 'implementation',
+      demand,
+      overrideModel,
+      purpose: 'primary'
+    });
+    let currentModel = modelChain[0] || activeModel;
     entry.impl = {
       status: 'running',
       attempts,
       run_id: runId,
-      model: activeModel,
+      model: currentModel,
       agent: agentMeta.agent,
       agent_version: agentMeta.agent_version,
       worktree: sandbox.enabled ? workDir : '',
@@ -428,36 +448,79 @@ async function implementDemand(
     };
     log(`#${demand.id} 开始自动实施（run=${runId}，工作目录 ${workDir}${sandbox.branch ? `，分支 ${sandbox.branch}` : ''}）`);
 
+    const pushLogs = (lines, phase = 'implementing') => {
+      if (!api || typeof api.pushRunLogs !== 'function') return;
+      return api.pushRunLogs(runId, { lines, phase, node_id: nodeId }).catch(() => {});
+    };
+    const renewLease = () => {
+      if (!api || typeof api.renewLease !== 'function') return;
+      return api.renewLease(demand.id, { lock_minutes: 60, run_id: runId }).catch(() => {});
+    };
+
     const before = gitChangedFiles(workDir);
-    let result = await runAgent(cfg, promptFile, demand.id, {
-      auto: impl,
-      promptText,
-      workspace: workDir,
-      log_prefix: 'implement',
-      overrideModel: activeModel,
-      runId
-    });
-    agentMeta = mergeAgentMeta(agentMeta, result.agent);
-    let totalInputTokens = (result.usage && result.usage.input_tokens) || 0;
-    let totalOutputTokens = (result.usage && result.usage.output_tokens) || 0;
+    let result = null;
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+
+    for (let idx = 0; idx < modelChain.length; idx += 1) {
+      currentModel = modelChain[idx] || '';
+      if (idx > 0) {
+        log(`#${demand.id} 主模型瞬态失败，自动降级切换模型重试 → ${currentModel || 'default'}`);
+        await pushLogs([`[fallback] 自动切换模型重试：${currentModel || 'default'}`], 'fallback');
+      }
+      result = await runAgent(cfg, promptFile, demand.id, {
+        auto: impl,
+        promptText,
+        workspace: workDir,
+        log_prefix: 'implement',
+        overrideModel: currentModel,
+        runId,
+        stage: 'implementation',
+        onLogChunk: (lines) => pushLogs(lines, 'implementing'),
+        onHeartbeat: renewLease
+      });
+      agentMeta = mergeAgentMeta(agentMeta, result.agent);
+      totalInputTokens += (result.usage && result.usage.input_tokens) || 0;
+      totalOutputTokens += (result.usage && result.usage.output_tokens) || 0;
+      if (result.cancelled || (result.code === 0 && !result.timedOut)) break;
+      const probeCat = classifyFailure({
+        timedOut: result.timedOut,
+        cancelled: result.cancelled,
+        code: result.code,
+        output: result.output
+      });
+      if (
+        idx + 1 >= modelChain.length ||
+        !shouldFallbackToNextModel({
+          timedOut: result.timedOut,
+          code: result.code,
+          failureCategory: probeCat,
+          output: result.output
+        })
+      ) {
+        break;
+      }
+    }
+
     let latestOutput = result.output;
-    const usedModel = result.model || activeModel || 'default';
+    const usedModel = result.model || currentModel || 'default';
 
     // 执行本地验证命令 + 最多 2 轮内循环自愈（不释放锁）
     const maxRepairs = Math.max(
       impl.max_verify_repairs !== undefined ? Number(impl.max_verify_repairs) : DEFAULT_MAX_VERIFY_REPAIRS,
       0
     );
-    let verify = runVerifyCommands(impl.verify_commands, workDir);
+    let verify = result.cancelled ? [] : runVerifyCommands(impl.verify_commands, workDir);
     let verifyFailed = verify.filter((item) => item.status !== 'pass');
     let repairRound = 0;
 
-    while (verifyFailed.length > 0 && repairRound < maxRepairs) {
+    while (!result.cancelled && verifyFailed.length > 0 && repairRound < maxRepairs) {
       repairRound += 1;
       const failedItem = verifyFailed[0];
       log(
         `#${demand.id} 验证命令失败（${failedItem.command}），启动第 ${repairRound}/${maxRepairs} 轮自愈修复...`
       );
+      await pushLogs([`[verify] 命令失败，启动第 ${repairRound}/${maxRepairs} 轮自愈：${failedItem.command}`], 'verify_repair');
       const repairPromptText = buildVerifyRepairPrompt(demand, failedItem, repairRound, maxRepairs);
       const repairPromptFile = promptPath(cfg, demand.id, `impl-repair-${repairRound}-`);
       fs.writeFileSync(repairPromptFile, repairPromptText, 'utf8');
@@ -467,8 +530,11 @@ async function implementDemand(
         promptText: repairPromptText,
         workspace: workDir,
         log_prefix: `implement-repair-${repairRound}`,
-        overrideModel: activeModel,
-        runId
+        overrideModel: currentModel,
+        runId,
+        stage: 'implementation',
+        onLogChunk: (lines) => pushLogs(lines, `verify_repair_${repairRound}`),
+        onHeartbeat: renewLease
       });
       agentMeta = mergeAgentMeta(agentMeta, repairResult.agent);
       totalInputTokens += (repairResult.usage && repairResult.usage.input_tokens) || 0;
@@ -479,7 +545,7 @@ async function implementDemand(
         latestOutput = repairResult.output;
       }
 
-      verify = runVerifyCommands(impl.verify_commands, workDir);
+      verify = result.cancelled ? [] : runVerifyCommands(impl.verify_commands, workDir);
       verifyFailed = verify.filter((item) => item.status !== 'pass');
     }
 
@@ -502,24 +568,52 @@ async function implementDemand(
     let failureCategory = '';
     let failureRawOutput = result.output;
 
-    if (result.timedOut) {
+    if (result.cancelled) {
+      problems.push('管理员在监控台手动中止了本次运行');
+      failureCategory = 'CANCELLED';
+    } else if (result.timedOut) {
       problems.push('Agent 执行超时');
       failureCategory = 'CLI_TIMEOUT';
     } else if (result.code !== 0) {
       problems.push(`Agent exit=${result.code}`);
-      // 先按输出判断是否为额度/限流/网络类瞬态错误，避免被后续契约问题覆盖成不可重试
       failureCategory = classifyFailure({
         timedOut: false,
+        cancelled: false,
         code: result.code,
         output: result.output,
         reason: `exit_${result.code}`
       });
     }
 
-    if (verifyFailed.length) {
+    if (!result.cancelled && verifyFailed.length) {
       problems.push(`验证命令失败（已自愈 ${repairRound} 轮）：${verifyFailed[0].command}`);
       failureCategory = 'VERIFY_FAILED';
       failureRawOutput = verifyFailed[0].full_output || verifyFailed[0].detail;
+      recordProjectLesson(cfg.name, {
+        category: 'verify_failed',
+        demandId: demand.id,
+        text: `验证命令 ${verifyFailed[0].command} 失败：${String(verifyFailed[0].detail || '').slice(0, 140)}`
+      });
+    }
+
+    // 确定性策略门禁：提交前校验受保护路径、变更规模上限与明文密钥扫描
+    if (!result.cancelled) {
+      const policyRes = evaluatePolicyGate({
+        entries: sandbox.entries || [],
+        workspace: sandbox.enabled ? '' : workDir,
+        cfg,
+        demand
+      });
+      if (!policyRes.ok) {
+        problems.push(`触发确定性策略门禁：${policyRes.violations.join('；')}`);
+        failureCategory = 'POLICY_VIOLATION';
+        failureRawOutput = policyRes.violations.join('\n');
+        recordProjectLesson(cfg.name, {
+          category: 'policy_violation',
+          demandId: demand.id,
+          text: policyRes.violations[0]
+        });
+      }
     }
 
     if (before && changed.length === 0) {
@@ -644,8 +738,10 @@ async function implementDemand(
       };
     }
 
-    // 验证全部通过：在 worktree 分支自动提交（可选 auto_push）
+    // 验证全部通过：在 worktree 分支自动提交（可选 auto_push & auto_pr）并采集脱敏 Diff 预览
     let gitOutcome = { committed: false, pushed: false };
+    let diffArtifacts = { diff_stat: '', diff_patch: '', added_lines: 0, deleted_lines: 0 };
+    let prUrl = '';
     if (sandbox.enabled) {
       const commitMsg = `feat(${demand.code || `#${demand.id}`}): ${String(demand.title || '自动实施').slice(0, 72)}`;
       gitOutcome = sandbox.commitAndPush({
@@ -656,27 +752,43 @@ async function implementDemand(
         log(
           `#${demand.id} 已提交至分支 ${sandbox.branch}${gitOutcome.pushed ? '（已自动推送到远端）' : ''}`
         );
+        diffArtifacts = sandbox.collectDiff();
+        if (gitOutcome.pushed && impl.auto_pr) {
+          prUrl = sandbox.createDraftPr({
+            demand,
+            summary: parsed.implementation_summary,
+            autoPr: true,
+            baseBranch: impl.base_branch || cfg.base_branch || '',
+            log
+          });
+        }
       }
     }
 
     const fileCount = changed.length || parsed.files_changed.length;
     const totalTests = parsed.tests.length + verify.length;
+    const safeSummary = redactSecrets(parsed.implementation_summary);
     try {
       await api.completeImplementation(demand.id, {
-        implementation_summary: parsed.implementation_summary,
-        public_note: safePublicNote(parsed.public_note),
+        implementation_summary: safeSummary,
+        public_note: safePublicNote(redactSecrets(parsed.public_note)),
         actual_hours: parsed.actual_hours,
-        work_log_note: parsed.implementation_summary.slice(0, 160),
+        work_log_note: safeSummary.slice(0, 160),
         internal_note: `自动实施完成：改动 ${fileCount} 个文件，测试 ${totalTests} 项通过${
           repairRound ? `（自愈 ${repairRound} 轮）` : ''
-        }${sandbox.branch ? `，分支 ${sandbox.branch}` : ''}`,
+        }${sandbox.branch ? `，分支 ${sandbox.branch}` : ''}${prUrl ? `，Draft PR ${prUrl}` : ''}`,
         artifacts: {
           branch: sandbox.branch || undefined,
           pushed: gitOutcome.pushed || false,
+          pr_url: prUrl || undefined,
+          diff_stat: diffArtifacts.diff_stat || undefined,
+          diff_patch: diffArtifacts.diff_patch || undefined,
+          added_lines: diffArtifacts.added_lines || 0,
+          deleted_lines: diffArtifacts.deleted_lines || 0,
           files_changed: changed.length ? changed : parsed.files_changed,
           tests: [
-            ...parsed.tests,
-            ...verify.map(({ full_output: _f, ...rest }) => rest)
+            ...parsed.tests.map((t) => ({ ...t, detail: redactSecrets(t.detail) })),
+            ...verify.map(({ full_output: _f, ...rest }) => ({ ...rest, detail: redactSecrets(rest.detail) }))
           ],
           agent: agentMeta.agent,
           agent_version: agentMeta.agent_version,

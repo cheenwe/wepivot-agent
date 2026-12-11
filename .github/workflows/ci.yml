@@ -1,0 +1,25 @@
+name: WePivot Agent CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - name: Syntax check all JS modules
+        run: |
+          find src bin extension -name '*.js' -exec node --check {} +
+      - name: Run core & delta & P1-P3 verification suites
+        run: |
+          node test/verify_plan.js
+          node test/verify_delta_plan.js
+          node test/verify_p1_p3.js

@@ -14,8 +14,10 @@ const { ensureDir } = require('../config/loader');
 const { getRuntimePaths } = require('../daemon/scheduler');
 const { extractTokenUsage, recordUsage } = require('../finops/tracker');
 const { describeAgent, describeAgentWithUsage } = require('./agent_identity');
+const { redactSecrets } = require('../security/redactor');
 
 const activeChildren = new Set();
+const activeRunsById = new Map();
 
 function terminate(child) {
   try {
@@ -38,7 +40,19 @@ function killAgentProcesses() {
     count += 1;
   }
   activeChildren.clear();
+  activeRunsById.clear();
   return count;
+}
+
+/** 按 run_id 精确中止正在运行的本地 Agent 进程组（配合管理端一键 Cancel Run） */
+function cancelRunProcess(runId) {
+  const key = String(runId || '').trim();
+  if (!key) return false;
+  const entry = activeRunsById.get(key);
+  if (!entry || !entry.child) return false;
+  entry.cancelled = true;
+  terminate(entry.child);
+  return true;
 }
 
 /** 用随机 XML 定界符包裹平台不可信输入，防止 Prompt 注入 */
@@ -224,14 +238,18 @@ function executeAgentCli(cfg, {
   logPrefix = 'auto',
   overrideModel = '',
   runId = '',
-  stage = ''
+  stage = '',
+  onLogChunk = null,
+  onHeartbeat = null,
+  heartbeatIntervalMs = 5 * 60 * 1000
 }) {
   const spec = buildSafeSpawnSpec(command, { promptFile, overrideModel });
   const agent = describeAgent(command);
   const logFile = runtimeLogPath(cfg, demandId, logPrefix);
-  const fd = fs.openSync(logFile, 'w');
+  const logStream = fs.createWriteStream(logFile, { flags: 'w' });
   const startedAt = Date.now();
   let timedOut = false;
+  const runEntry = { child: null, cancelled: false };
 
   const content = promptText !== undefined && promptText !== null
     ? String(promptText)
@@ -243,11 +261,13 @@ function executeAgentCli(cfg, {
     const child = spawn(spec.bin, spec.args, {
       cwd: workspace || cfg.workspace || process.cwd(),
       detached: true,
-      stdio: [spec.useStdin ? 'pipe' : 'ignore', fd, fd],
+      stdio: [spec.useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       env: buildRuntimeEnv(cfg, { demandId, promptFile, logFile, overrideModel, runId, agent })
     });
 
+    runEntry.child = child;
     activeChildren.add(child);
+    if (runId) activeRunsById.set(String(runId), runEntry);
 
     if (spec.useStdin && child.stdin) {
       child.stdin.on('error', () => {
@@ -256,63 +276,118 @@ function executeAgentCli(cfg, {
       child.stdin.end(content, 'utf8');
     }
 
+    let pendingLines = [];
+    let partialLine = '';
+    let lastFlushAt = 0;
+    const flushLiveLogs = (force = false) => {
+      if (typeof onLogChunk !== 'function' || !pendingLines.length) return;
+      const now = Date.now();
+      if (!force && now - lastFlushAt < 3000) return;
+      lastFlushAt = now;
+      const batch = pendingLines.splice(-30);
+      pendingLines = [];
+      try {
+        Promise.resolve(onLogChunk(batch.map((l) => redactSecrets(l)))).catch(() => {});
+      } catch (_err) {
+        /* ignore */
+      }
+    };
+
+    const handleStreamData = (chunk) => {
+      logStream.write(chunk);
+      if (typeof onLogChunk === 'function') {
+        const text = partialLine + chunk.toString('utf8');
+        const parts = text.split(/\r?\n/);
+        partialLine = parts.pop() || '';
+        for (const line of parts) {
+          if (line.trim()) pendingLines.push(line.slice(0, 400));
+        }
+        if (pendingLines.length > 60) pendingLines = pendingLines.slice(-60);
+        flushLiveLogs(false);
+      }
+    };
+
+    if (child.stdout) child.stdout.on('data', handleStreamData);
+    if (child.stderr) child.stderr.on('data', handleStreamData);
+
+    const logFlushTimer =
+      typeof onLogChunk === 'function' ? setInterval(() => flushLiveLogs(true), 3500) : null;
+    const leaseTimer =
+      typeof onHeartbeat === 'function' && heartbeatIntervalMs > 0
+        ? setInterval(() => {
+            try {
+              Promise.resolve(onHeartbeat()).catch(() => {});
+            } catch (_err) {
+              /* ignore */
+            }
+          }, heartbeatIntervalMs)
+        : null;
+
     const timeoutMs = Math.max(Number(timeoutMinutes) || 20, 1) * 60 * 1000;
     const timer = setTimeout(() => {
       timedOut = true;
       terminate(child);
     }, timeoutMs);
 
+    let settled = false;
     const finalize = (code, extraErr = '') => {
+      if (settled) return;
+      settled = true;
       activeChildren.delete(child);
+      if (runId && activeRunsById.get(String(runId)) === runEntry) {
+        activeRunsById.delete(String(runId));
+      }
       clearTimeout(timer);
-      try {
-        fs.closeSync(fd);
-      } catch (_err) {
-        /* ignore */
-      }
-      let output = '';
-      try {
-        output = fs.readFileSync(logFile, 'utf8');
-      } catch (_err) {
-        output = '';
-      }
-      if (extraErr) output = `${output}\n${extraErr}`.trim();
-      const durationMs = Date.now() - startedAt;
-      const usage = extractTokenUsage(output, content);
-      const agentMeta = describeAgentWithUsage(command, output);
-      try {
-        if (cfg && cfg.name) {
-          recordUsage(cfg.name, {
-            model: spec.model,
-            agent: agentMeta.agent,
-            agent_label: agentMeta.agent_label,
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            estimated: usage.estimated,
-            credits_used: agentMeta.credits_used,
-            quota_used: agentMeta.quota_used,
-            quota_total: agentMeta.quota_total,
-            quota_unit: agentMeta.quota_unit,
-            quota_exhausted: agentMeta.quota_exhausted,
-            usage_source: agentMeta.usage_source,
-            duration_ms: durationMs,
-            succeeded: code === 0 && !timedOut,
-            stage: stage || (String(logPrefix).startsWith('implement') ? 'implementation' : 'analysis'),
-            demand_id: demandId || null
-          });
+      if (logFlushTimer) clearInterval(logFlushTimer);
+      if (leaseTimer) clearInterval(leaseTimer);
+      if (partialLine.trim()) pendingLines.push(partialLine.slice(0, 400));
+      flushLiveLogs(true);
+      logStream.end(() => {
+        let output = '';
+        try {
+          output = fs.readFileSync(logFile, 'utf8');
+        } catch (_err) {
+          output = '';
         }
-      } catch (_err) {
-        /* FinOps 记账失败不影响主流程 */
-      }
-      resolve({
-        code,
-        timedOut,
-        output,
-        logFile,
-        model: spec.model,
-        durationMs,
-        usage,
-        agent: agentMeta
+        if (extraErr) output = `${output}\n${extraErr}`.trim();
+        const durationMs = Date.now() - startedAt;
+        const usage = extractTokenUsage(output, content);
+        const agentMeta = describeAgentWithUsage(command, output);
+        try {
+          if (cfg && cfg.name) {
+            recordUsage(cfg.name, {
+              model: spec.model,
+              agent: agentMeta.agent,
+              agent_label: agentMeta.agent_label,
+              input_tokens: usage.input_tokens,
+              output_tokens: usage.output_tokens,
+              estimated: usage.estimated,
+              credits_used: agentMeta.credits_used,
+              quota_used: agentMeta.quota_used,
+              quota_total: agentMeta.quota_total,
+              quota_unit: agentMeta.quota_unit,
+              quota_exhausted: agentMeta.quota_exhausted,
+              usage_source: agentMeta.usage_source,
+              duration_ms: durationMs,
+              succeeded: code === 0 && !timedOut && !runEntry.cancelled,
+              stage: stage || (String(logPrefix).startsWith('implement') ? 'implementation' : 'analysis'),
+              demand_id: demandId || null
+            });
+          }
+        } catch (_err) {
+          /* FinOps 记账失败不影响主流程 */
+        }
+        resolve({
+          code,
+          timedOut,
+          cancelled: runEntry.cancelled,
+          output,
+          logFile,
+          model: spec.model,
+          durationMs,
+          usage,
+          agent: agentMeta
+        });
       });
     };
 
@@ -321,9 +396,9 @@ function executeAgentCli(cfg, {
   });
 }
 
-/** 截取末尾 30 行且不超过 2KB 的错误摘要 */
+/** 截取末尾 30 行且不超过 2KB 的脱敏错误摘要 */
 function extractErrorSnippet(output, maxLines = 30, maxBytes = 2048) {
-  const text = String(output || '').trim();
+  const text = redactSecrets(String(output || '').trim());
   if (!text) return '';
   const tail = text.split(/\r?\n/).slice(-maxLines).join('\n');
   const buf = Buffer.from(tail, 'utf8');
@@ -332,10 +407,12 @@ function extractErrorSnippet(output, maxLines = 30, maxBytes = 2048) {
 }
 
 /** 标准化失败分类 */
-function classifyFailure({ timedOut = false, code = 0, output = '', reason = '' } = {}) {
+function classifyFailure({ timedOut = false, cancelled = false, code = 0, output = '', reason = '' } = {}) {
+  if (cancelled) return 'CANCELLED';
   if (timedOut) return 'CLI_TIMEOUT';
   const r = String(reason || '').toLowerCase();
   const out = String(output || '');
+  if (r.includes('policy_violation') || r.includes('策略门禁')) return 'POLICY_VIOLATION';
   if (r.includes('budget_exceeded') || r.includes('预算熔断')) return 'BUDGET_EXCEEDED';
   if (r.includes('verify')) return 'VERIFY_FAILED';
   if (r.includes('no_code_change') || r.includes('未检测到代码改动')) return 'NO_CODE_CHANGE';
@@ -378,6 +455,7 @@ module.exports = {
   splitCommandArgs,
   wrapUntrustedDemand,
   killAgentProcesses,
+  cancelRunProcess,
   runtimeLogPath,
   runtimePromptPath,
   extractErrorSnippet,
