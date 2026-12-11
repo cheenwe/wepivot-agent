@@ -123,6 +123,11 @@ class WepivotApi {
     return this.request('POST', `/demands/${id}/release`, { body: { note } });
   }
 
+  // 人工把任务交给指定执行器（如 trae）推进，Daemon 不再抢占
+  handoff(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/handoff`, { body: payload });
+  }
+
   // 任务标签：平台接口上线后生效（当前规范尚未包含该端点，404 时由调用方排队重试）
   addDemandTags(id, tags) {
     return this.request('POST', `/demands/${id}/tags`, { body: { tags, append: true } });

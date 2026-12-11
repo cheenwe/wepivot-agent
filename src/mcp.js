@@ -428,7 +428,7 @@ function createHandlers(cfg, api) {
     },
 
     wepivot_claim_analysis: async (args) => {
-      const res = await api.claimAnalysis(args.id, { agent_name: agentDisplayName() });
+      const res = await api.claimAnalysis(args.id, { agent_name: agentDisplayName(), agent: mcpClient.agent });
       await startRun(args.id, 'analysis', args.model);
       return res;
     },
@@ -452,7 +452,7 @@ function createHandlers(cfg, api) {
       api.estimate(args.id, { estimated_hours: args.estimated_hours, note: args.note }),
 
     wepivot_claim_implementation: async (args) => {
-      const res = await api.claimImplementation(args.id, { agent_name: agentDisplayName() });
+      const res = await api.claimImplementation(args.id, { agent_name: agentDisplayName(), agent: mcpClient.agent });
       await startRun(args.id, 'implementation', args.model);
       return res;
     },

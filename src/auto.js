@@ -20,7 +20,7 @@ const {
   retryDelayMs
 } = require('./runner/executor');
 const { findSuggestedContext, formatSuggestedContext } = require('./runner/context_finder');
-const { describeAgent, mergeAgentMeta, toReportFields } = require('./runner/agent_identity');
+const { describeAgent, detectAgent, mergeAgentMeta, toReportFields } = require('./runner/agent_identity');
 const { validateAnalysisOutput, buildAnalysisFormatRepairPrompt } = require('./runner/contract');
 const { checkBudget, formatTokens } = require('./finops/tracker');
 
@@ -275,7 +275,7 @@ async function analyzeDemand(
   entry.auto = { status: 'claiming', attempts, run_id: runId, started_at: startedIso };
 
   try {
-    await api.claimAnalysis(demand.id);
+    await api.claimAnalysis(demand.id, { agent: detectAgent(auto.command).key });
   } catch (err) {
     if (err.status === 409) {
       entry.auto = { status: 'skipped', reason: 'claimed_by_other', at: new Date().toISOString() };

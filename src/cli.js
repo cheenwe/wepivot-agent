@@ -433,8 +433,38 @@ async function cmdHumanDecision(action, flags) {
   );
 }
 
-async function cmdAuto(flags) {
+// 人工把任务交给指定执行器（如 trae）推进
+async function cmdHandoff(flags) {
   const cfg = requireConfig(loadCfg(flags));
+  if (!flags.id) throw new Error('缺少 --id');
+  const agent = String(flags.agent || 'trae').trim().toLowerCase();
+  const api = new WepivotApi(cfg);
+  const data = await api.handoff(flags.id, {
+    agent,
+    note: flags.note ? String(flags.note) : undefined,
+    agent_name: process.env.WEPIVOT_AGENT_NAME || 'Trae（编辑器）'
+  });
+  const demand = data && data.demand;
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        demand: demand
+          ? {
+              id: demand.id,
+              code: demand.code,
+              ai_stage: demand.ai_stage,
+              ai_preferred_agent: demand.ai_preferred_agent
+            }
+          : null
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function cmdAuto(flags) {  const cfg = requireConfig(loadCfg(flags));
 
   if (flags.detect) {
     const found = detectAgents();
@@ -1113,6 +1143,9 @@ async function main(argv) {
         break;
       case 'reject':
         await cmdHumanDecision('reject', flags);
+        break;
+      case 'handoff':
+        await cmdHandoff(flags);
         break;
       case 'status':
         cmdStatus(flags);

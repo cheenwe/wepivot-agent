@@ -1151,7 +1151,7 @@ function renderDetail(profile, demand, card, ctx = {}) {
     <button class="secondary" data-action="openCard">打开任务卡片</button>
     ${
       !isDone && ['pending_analysis', 'rejected'].includes(String(demand.ai_stage))
-        ? '<button class="primary" data-action="analyze">开始分析</button>'
+        ? '<button class="primary" data-action="analyze">开始分析</button><button class="secondary" data-action="handoffTrae">交给 Trae</button>'
         : ''
     }
     ${
@@ -1198,6 +1198,7 @@ function renderDetail(profile, demand, card, ctx = {}) {
     ${kv('计划 / 实际', `${demand.planned_hours || '-'} / ${demand.actual_hours || '-'}`)}
     ${kv('创建时间', fmtTime(demand.created_at))}
     ${kv('认领人', demand.ai_claimed_by)}
+    ${kv('指定执行器', demand.ai_preferred_agent_label || demand.ai_preferred_agent)}
   </div>
 
   ${aiDocHtml}
@@ -1273,6 +1274,7 @@ function renderDetail(profile, demand, card, ctx = {}) {
       else if (action === 'openCard') vscode.postMessage({ type: 'openCard' });
       else if (action === 'refresh') vscode.postMessage({ type: 'refresh' });
       else if (action === 'analyze') vscode.postMessage({ type: 'analyze' });
+      else if (action === 'handoffTrae') vscode.postMessage({ type: 'handoffTrae' });
       else if (action === 'openPlatform') vscode.postMessage({ type: 'openPlatform' });
       else if (action === 'approve' || action === 'reject') {
         const noteEl = document.getElementById('reviewNote');
@@ -1464,6 +1466,35 @@ async function showDetail(arg) {
           return;
         }
         await vscode.env.openExternal(vscode.Uri.parse(url));
+        return;
+      }
+      if (msg.type === 'handoffTrae') {
+        const profile = detailState.profile;
+        const demandId = detailState.id;
+        const out = await run([
+          'handoff',
+          '--id',
+          String(demandId),
+          '--agent',
+          'trae',
+          '--profile',
+          profile
+        ]);
+        if (!out.ok) {
+          vscode.window.showErrorMessage(
+            `交给 Trae 失败：${out.stderr || out.stdout || '未知原因'}`
+          );
+          return;
+        }
+        const prompt = `读取 wepivot_queue，认领并处理 #${demandId}「${
+          detailState.title || ''
+        }」；该任务已指定由 Trae 推进。`;
+        await vscode.env.clipboard.writeText(prompt);
+        vscode.window.showInformationMessage(
+          `#${demandId} 已交给 Trae：任务归属已更新并释放锁，指令已复制，直接在对话中粘贴即可。`
+        );
+        if (tasksProviderRef) tasksProviderRef.refresh();
+        await showDetail({ profile, id: demandId });
         return;
       }
       if (msg.type === 'analyze') {

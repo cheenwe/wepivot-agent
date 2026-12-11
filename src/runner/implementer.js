@@ -9,7 +9,7 @@ const { formatPriorChanges, formatRecentComments } = require('../tasks');
 const { runAgent, promptPath, downloadDemandAssets, renderAssets } = require('../auto');
 const { getNodeId, generateRunId } = require('../daemon/scheduler');
 const { wrapUntrustedDemand, extractErrorSnippet, classifyFailure, isRetryableFailure, retryDelayMs } = require('./executor');
-const { describeAgent, mergeAgentMeta, toReportFields } = require('./agent_identity');
+const { describeAgent, detectAgent, mergeAgentMeta, toReportFields } = require('./agent_identity');
 const { createWorktreeSandbox } = require('./worktree');
 const { validateImplementationOutput } = require('./contract');
 const { checkBudget, formatTokens } = require('../finops/tracker');
@@ -359,7 +359,7 @@ async function implementDemand(
 
   entry.impl = { status: 'claiming', attempts, run_id: runId, started_at: startedIso };
   try {
-    await api.claimImplementation(demand.id);
+    await api.claimImplementation(demand.id, { agent: detectAgent(impl.command).key });
   } catch (err) {
     if (err.status === 409) {
       entry.impl = { status: 'skipped', reason: 'claimed_by_other', attempts, at: at() };
