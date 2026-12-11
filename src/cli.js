@@ -91,10 +91,12 @@ function help() {
   wepivot dispatch --id <id> [--profile <name>] [--force]
   wepivot download --id <id> --attachment-id <aid> [--profile <name>]
   wepivot demand --id <id> [--profile <name>]   输出需求完整 JSON（详情面板用）
+  wepivot create --title "标题" [--description "描述"] [--priority high|medium|low]
+                                             新建需求（需平台开放 POST /demands）
 
 编辑器 / 服务：
   wepivot mcp [--profile <name>]             MCP stdio 服务（编辑器调用）
-  wepivot install --editor <trae|cursor|workbuddy|generic> [--profile <name>] [--project <dir>] [--user]
+  wepivot install --editor <trae|cursor|workbuddy|qoder|qoder-cn|generic> [--profile <name>] [--project <dir>] [--user]
   wepivot service install|uninstall|status
 
 未传 --profile 时按以下顺序解析：环境变量 WEPIVOT_PROFILE → 当前目录窗口绑定
@@ -335,6 +337,32 @@ function detectAgents() {
   return found;
 }
 
+// 可直连 MCP 的编辑器（Trae / WorkBuddy 没有无头 CLI，靠编辑器内的 Agent 调用 wepivot_* 工具）
+function detectEditors() {
+  const found = [];
+  const checks = [
+    { key: 'trae', cli: '/usr/local/bin/trae', apps: ['Trae CN', 'Trae'] },
+    { key: 'qoder', cli: '', apps: ['Qoder', 'Qoder IDE'] },
+    { key: 'qoder-cn', cli: '', apps: ['Qoder CN'] },
+    { key: 'workbuddy', cli: '', apps: ['WorkBuddy', 'WorkBuddy AI'] }
+  ];
+  for (const item of checks) {
+    let hit = false;
+    if (item.cli) {
+      try {
+        hit = fs.existsSync(item.cli);
+      } catch (_err) {
+        /* ignore */
+      }
+    }
+    if (!hit && process.platform === 'darwin') {
+      hit = item.apps.some((app) => fs.existsSync(`/Applications/${app}.app`));
+    }
+    if (hit) found.push(item.key);
+  }
+  return found;
+}
+
 // 安全 stdin 管道模式推荐命令（已废除不安全的 $(cat {prompt}) Shell 拼接）
 function recommendedCommand(bin) {
   if (bin === 'cursor-agent') {
@@ -410,13 +438,22 @@ async function cmdAuto(flags) {
 
   if (flags.detect) {
     const found = detectAgents();
-    if (!found.length) {
-      console.log('未检测到可用的 Agent CLI（cursor-agent / claude / codex）');
-      return;
+    if (found.length) {
+      console.log('检测到无头 Agent CLI：');
+      for (const bin of found) {
+        console.log(`  ${bin} → wepivot auto --on --command '${recommendedCommand(bin)}'`);
+      }
+    } else {
+      console.log('未检测到可无头执行的 Agent CLI（cursor-agent / claude / codex）');
     }
-    console.log('检测到：');
-    for (const bin of found) {
-      console.log(`  ${bin} → wepivot auto --on --command '${recommendedCommand(bin)}'`);
+    const editors = detectEditors();
+    if (editors.length) {
+      console.log('\n检测到可直连 MCP 的编辑器（在其中直接调用 wepivot_* 工具）：');
+      for (const editor of editors) {
+        console.log(
+          `  ${editor} → wepivot install --editor ${editor} --project ${process.cwd()} --profile ${cfg.name}`
+        );
+      }
     }
     return;
   }
@@ -587,6 +624,9 @@ function buildFinopsSnapshot(profileName) {
     output_tokens: today.output_tokens || 0,
     total_tokens: today.total_tokens || 0,
     estimated_cost_usd: today.estimated_cost_usd || 0,
+    credits_used: today.credits_used || 0,
+    quota_exhausted_runs: today.quota_exhausted_runs || 0,
+    agents: today.agents || {},
     duration_ms: today.duration_ms || 0,
     avg_duration_ms: today.avg_duration_ms || 0,
     runs: today.runs || 0,
@@ -672,6 +712,19 @@ function cmdStatus(flags) {
   console.log(
     `  今日耗时：${formatDurationMs(finops.duration_ms)}（平均单次 ${formatDurationMs(finops.avg_duration_ms)}）`
   );
+  const agentEntries = Object.values(finops.agents || {});
+  if (agentEntries.length) {
+    console.log(
+      `  执行器：${agentEntries
+        .map(
+          (a) =>
+            `${a.label || a.agent} ${a.runs} 次${a.credits_used ? ` / ${a.credits_used} 积分` : ''}${
+              a.quota_exhausted_runs ? ` / 额度耗尽 ${a.quota_exhausted_runs} 次` : ''
+            }`
+        )
+        .join('；')}`
+    );
+  }
   console.log(
     `  预算状态：${finops.budget_status}${finops.budget_reason ? ` — ${finops.budget_reason}` : ''}`
   );
@@ -767,6 +820,26 @@ async function cmdDemand(flags) {
   console.log(JSON.stringify({ profile: cfg.name, demand }, null, 2));
 }
 
+async function cmdCreate(flags) {
+  const cfg = requireConfig(loadCfg(flags));
+  if (!flags.title) throw new Error('缺少 --title');
+  const api = new WepivotApi(cfg);
+  const payload = { title: String(flags.title), description: String(flags.description || '') };
+  if (flags.priority) payload.priority = String(flags.priority);
+  if (flags.type) payload.demand_type = String(flags.type);
+  try {
+    const demand = await api.createDemand(payload);
+    console.log(JSON.stringify({ profile: cfg.name, demand }, null, 2));
+  } catch (err) {
+    if (err.status === 404 || err.status === 405) {
+      throw new Error(
+        `平台暂未提供新建需求接口（HTTP ${err.status}），请先在平台手动建单；接口上线后此命令自动可用`
+      );
+    }
+    throw err;
+  }
+}
+
 async function cmdDownload(flags) {  const cfg = requireConfig(loadCfg(flags));
   if (!flags.id || !flags['attachment-id']) throw new Error('缺少 --id 或 --attachment-id');
   const api = new WepivotApi(cfg);
@@ -805,8 +878,38 @@ const EDITOR_PATHS = {
     user: path.join(os.homedir(), '.workbuddy', 'mcp.json'),
     project: path.join('.workbuddy', 'mcp.json'),
     rules: 'AGENTS.md'
+  },
+  qoder: {
+    user: path.join(os.homedir(), '.qoder', 'mcp.json'),
+    project: path.join('.qoder', 'mcp.json'),
+    rules: 'AGENTS.md'
+  },
+  'qoder-cn': {
+    user: path.join(os.homedir(), '.qoder-cn', 'mcp.json'),
+    project: path.join('.qoder-cn', 'mcp.json'),
+    rules: 'AGENTS.md'
   }
 };
+
+// 编辑器内执行 install 时 process.execPath 可能是 Electron Helper，不能当作 node 使用
+function resolveNodeBin() {
+  const base = path.basename(process.execPath || '').toLowerCase();
+  if (base === 'node' || base === 'node.exe') return process.execPath;
+  const candidates = [
+    process.env.WEPIVOT_NODE,
+    '/usr/local/bin/node',
+    '/opt/homebrew/bin/node',
+    path.join(os.homedir(), '.local/bin/node')
+  ].filter(Boolean);
+  for (const bin of candidates) {
+    try {
+      if (fs.existsSync(bin)) return bin;
+    } catch (_err) {
+      /* ignore */
+    }
+  }
+  return 'node';
+}
 
 function mcpSnippet(profileName) {
   const args = [BIN, 'mcp'];
@@ -814,7 +917,7 @@ function mcpSnippet(profileName) {
   return {
     mcpServers: {
       wepivot: {
-        command: process.execPath,
+        command: resolveNodeBin(),
         args,
         env: { WEPIVOT_HOME: HOME_DIR }
       }
@@ -851,7 +954,7 @@ function cmdInstall(flags) {
   }
 
   const paths = EDITOR_PATHS[editor];
-  if (!paths) throw new Error(`未知编辑器：${editor}（支持 trae / cursor / workbuddy / generic）`);
+  if (!paths) throw new Error(`未知编辑器：${editor}（支持 trae / cursor / workbuddy / qoder / qoder-cn / generic）`);
 
   const mcpFile = scope === 'user' ? paths.user : path.join(projectDir, paths.project);
   mergeMcpConfig(mcpFile, profileName, dryRun);
@@ -1031,6 +1134,9 @@ async function main(argv) {
         break;
       case 'demand':
         await cmdDemand(flags);
+        break;
+      case 'create':
+        await cmdCreate(flags);
         break;
       case 'mcp':
         cmdMcp(flags);

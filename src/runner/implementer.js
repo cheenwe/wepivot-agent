@@ -8,7 +8,8 @@ const { loadCachedRules } = require('../rules');
 const { formatPriorChanges, formatRecentComments } = require('../tasks');
 const { runAgent, promptPath, downloadDemandAssets, renderAssets } = require('../auto');
 const { getNodeId, generateRunId } = require('../daemon/scheduler');
-const { wrapUntrustedDemand, extractErrorSnippet, classifyFailure } = require('./executor');
+const { wrapUntrustedDemand, extractErrorSnippet, classifyFailure, isRetryableFailure, retryDelayMs } = require('./executor');
+const { describeAgent, mergeAgentMeta, toReportFields } = require('./agent_identity');
 const { createWorktreeSandbox } = require('./worktree');
 const { validateImplementationOutput } = require('./contract');
 const { checkBudget, formatTokens } = require('../finops/tracker');
@@ -16,6 +17,8 @@ const { checkBudget, formatTokens } = require('../finops/tracker');
 const PUBLIC_FALLBACK = '本地开发与自测已完成，进入测试验证环节。';
 const MAX_TEST_DETAIL = 300;
 const DEFAULT_MAX_VERIFY_REPAIRS = 2;
+// 额度耗尽/限流/网络等瞬态失败的最大重试次数，独立于实施失败次数
+const DEFAULT_MAX_RETRIES = 24;
 
 function extractLastLines(text, maxLines = 100) {
   return String(text || '')
@@ -320,7 +323,14 @@ async function implementDemand(
 
   const key = String(demand.id);
   const entry = state.queue[key] || (state.queue[key] = {});
-  const attempts = ((entry.impl && entry.impl.attempts) || 0) + 1;
+  const prevImpl = entry.impl || {};
+  // 上一轮若是额度/限流/网络等瞬态失败，本轮重试不消耗正式实施次数，只累计 retry_count
+  const prevRetryable = prevImpl.status === 'failed' && isRetryableFailure(prevImpl.failure_category);
+  const attempts = prevRetryable
+    ? Math.max(Number(prevImpl.attempts) || 1, 1)
+    : (Number(prevImpl.attempts) || 0) + 1;
+  const retryCount = (Number(prevImpl.retry_count) || 0) + (prevRetryable ? 1 : 0);
+  const maxRetries = Math.max(Number(impl.max_retries) || DEFAULT_MAX_RETRIES, 1);
   const baseWorkspace = impl.workspace || cfg.workspace || process.cwd();
   const at = () => new Date().toISOString();
   const startedIso = at();
@@ -362,6 +372,7 @@ async function implementDemand(
   }
 
   const activeModel = overrideModel || impl.model || '';
+  let agentMeta = describeAgent(impl.command);
   await safeReportRun(api, {
     run_id: runId,
     project_uuid: projectUuid,
@@ -371,6 +382,7 @@ async function implementDemand(
     status: 'running',
     attempt: attempts,
     model: activeModel || 'default',
+    ...toReportFields(agentMeta),
     started_at: startedIso
   });
 
@@ -407,6 +419,8 @@ async function implementDemand(
       attempts,
       run_id: runId,
       model: activeModel,
+      agent: agentMeta.agent,
+      agent_version: agentMeta.agent_version,
       worktree: sandbox.enabled ? workDir : '',
       branch: sandbox.branch || '',
       started_at: startedIso,
@@ -423,6 +437,7 @@ async function implementDemand(
       overrideModel: activeModel,
       runId
     });
+    agentMeta = mergeAgentMeta(agentMeta, result.agent);
     let totalInputTokens = (result.usage && result.usage.input_tokens) || 0;
     let totalOutputTokens = (result.usage && result.usage.output_tokens) || 0;
     let latestOutput = result.output;
@@ -455,6 +470,7 @@ async function implementDemand(
         overrideModel: activeModel,
         runId
       });
+      agentMeta = mergeAgentMeta(agentMeta, repairResult.agent);
       totalInputTokens += (repairResult.usage && repairResult.usage.input_tokens) || 0;
       totalOutputTokens += (repairResult.usage && repairResult.usage.output_tokens) || 0;
       result = repairResult;
@@ -491,6 +507,13 @@ async function implementDemand(
       failureCategory = 'CLI_TIMEOUT';
     } else if (result.code !== 0) {
       problems.push(`Agent exit=${result.code}`);
+      // 先按输出判断是否为额度/限流/网络类瞬态错误，避免被后续契约问题覆盖成不可重试
+      failureCategory = classifyFailure({
+        timedOut: false,
+        code: result.code,
+        output: result.output,
+        reason: `exit_${result.code}`
+      });
     }
 
     if (verifyFailed.length) {
@@ -549,15 +572,31 @@ async function implementDemand(
       }
 
       const maxAttempts = Math.max(Number(impl.max_attempts) || 2, 1);
-      const needsIntervention = attempts >= maxAttempts || category === 'VERIFY_FAILED';
+      // 瞬态失败走独立 retry_count 与退避，不消耗 max_attempts
+      const retryable = isRetryableFailure(category);
+      const retryExhausted = retryable && retryCount >= maxRetries;
+      const needsIntervention = retryable
+        ? retryExhausted
+        : attempts >= maxAttempts || category === 'VERIFY_FAILED';
+      const retryDelay = !needsIntervention && retryable ? retryDelayMs(retryCount, category) : 0;
+      const nextRetryAt = retryDelay ? new Date(Date.now() + retryDelay).toISOString() : '';
       entry.impl = {
         status: needsIntervention ? 'gave_up' : 'failed',
         reason: problems.join('；'),
         failure_category: category,
+        retryable,
+        retry_count: retryCount,
+        max_retries: maxRetries,
+        next_retry_at: nextRetryAt,
         repairs: repairRound,
         attempts,
         run_id: runId,
         model: usedModel,
+        agent: agentMeta.agent,
+        agent_version: agentMeta.agent_version,
+        credits_used: Number(agentMeta.credits_used) || 0,
+        quota_exhausted: Boolean(agentMeta.quota_exhausted),
+        usage_source: agentMeta.usage_source,
         input_tokens: totalInputTokens,
         output_tokens: totalOutputTokens,
         log: result.logFile,
@@ -576,13 +615,22 @@ async function implementDemand(
         duration_ms: Date.now() - startedMs,
         input_tokens: totalInputTokens,
         output_tokens: totalOutputTokens,
+        ...toReportFields(agentMeta),
         failure_category: category,
         error_snippet: snippet || problems.join('；'),
         started_at: startedIso,
         finished_at: at()
       });
 
-      log(`#${demand.id} 自动实施未通过校验（${category}：${problems.join('；')}），已释放，日志：${result.logFile}`);
+      log(
+        `#${demand.id} 自动实施未通过校验（${category}：${problems.join('；')}）${
+          needsIntervention
+            ? '，已达重试上限转人工'
+            : retryable
+              ? `，将在 ${Math.round(retryDelay / 60000)} 分钟后第 ${retryCount + 1}/${maxRetries} 次重试`
+              : '，等待下次同步重试'
+        }，已释放，日志：${result.logFile}`
+      );
       return {
         ok: false,
         reason: 'not_compliant',
@@ -629,9 +677,14 @@ async function implementDemand(
           tests: [
             ...parsed.tests,
             ...verify.map(({ full_output: _f, ...rest }) => rest)
-          ]
+          ],
+          agent: agentMeta.agent,
+          agent_version: agentMeta.agent_version,
+          credits_used: Number(agentMeta.credits_used) || 0
         },
-        agent_name: cfg.label || cfg.name
+        agent_name: agentMeta.agent_label
+          ? `${cfg.label || cfg.name}（${agentMeta.agent_label}）`
+          : cfg.label || cfg.name
       });
     } catch (err) {
       try {
@@ -645,6 +698,10 @@ async function implementDemand(
         attempts,
         run_id: runId,
         model: usedModel,
+        agent: agentMeta.agent,
+        agent_version: agentMeta.agent_version,
+        credits_used: Number(agentMeta.credits_used) || 0,
+        usage_source: agentMeta.usage_source,
         input_tokens: totalInputTokens,
         output_tokens: totalOutputTokens,
         log: result.logFile,
@@ -662,6 +719,7 @@ async function implementDemand(
         duration_ms: Date.now() - startedMs,
         input_tokens: totalInputTokens,
         output_tokens: totalOutputTokens,
+        ...toReportFields(agentMeta),
         failure_category: 'MODEL_API_ERROR',
         error_snippet: extractErrorSnippet(err.message, 30, 2048),
         started_at: startedIso,
@@ -680,6 +738,11 @@ async function implementDemand(
       repairs: repairRound,
       run_id: runId,
       model: usedModel,
+      agent: agentMeta.agent,
+      agent_version: agentMeta.agent_version,
+      credits_used: Number(agentMeta.credits_used) || 0,
+      quota_exhausted: Boolean(agentMeta.quota_exhausted),
+      usage_source: agentMeta.usage_source,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
       branch: sandbox.branch || '',
@@ -703,6 +766,7 @@ async function implementDemand(
       duration_ms: Date.now() - startedMs,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
+      ...toReportFields(agentMeta),
       started_at: startedIso,
       finished_at: finishedIso
     });

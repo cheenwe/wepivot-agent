@@ -15,11 +15,17 @@ const {
   runtimePromptPath,
   runtimeLogPath,
   extractErrorSnippet,
-  classifyFailure
+  classifyFailure,
+  isRetryableFailure,
+  retryDelayMs
 } = require('./runner/executor');
 const { findSuggestedContext, formatSuggestedContext } = require('./runner/context_finder');
+const { describeAgent, mergeAgentMeta, toReportFields } = require('./runner/agent_identity');
 const { validateAnalysisOutput, buildAnalysisFormatRepairPrompt } = require('./runner/contract');
 const { checkBudget, formatTokens } = require('./finops/tracker');
+
+// 额度耗尽/限流/网络等瞬态失败的最大重试次数（退避最长 1 小时，足以覆盖账号额度恢复）
+const DEFAULT_MAX_RETRIES = 24;
 
 function promptPath(cfg, demandId, prefix = '') {
   return runtimePromptPath(cfg, demandId, prefix);
@@ -252,7 +258,14 @@ async function analyzeDemand(
 
   const entry = state.queue[String(demand.id)] || {};
   state.queue[String(demand.id)] = entry;
-  const attempts = ((entry.auto && entry.auto.attempts) || 0) + 1;
+  const prevAuto = entry.auto || {};
+  // 上一轮若是额度/限流/网络等瞬态失败，本轮重试不消耗正式尝试次数，只累计 retry_count
+  const prevRetryable = prevAuto.status === 'failed' && isRetryableFailure(prevAuto.failure_category);
+  const attempts = prevRetryable
+    ? Math.max(Number(prevAuto.attempts) || 1, 1)
+    : (Number(prevAuto.attempts) || 0) + 1;
+  const retryCount = (Number(prevAuto.retry_count) || 0) + (prevRetryable ? 1 : 0);
+  const maxRetries = Math.max(Number(auto.max_retries) || DEFAULT_MAX_RETRIES, 1);
   const runId = generateRunId();
   const nodeId = getNodeId();
   const startedIso = new Date().toISOString();
@@ -298,8 +311,18 @@ async function analyzeDemand(
 
   const { file: promptFile, text: promptText } = writePrompt(cfg, demand, card, assets, suggestedContext);
   const activeModel = overrideModel || auto.model || '';
-  entry.auto = { status: 'running', attempts, run_id: runId, model: activeModel, started_at: startedIso, prompt: promptFile };
-  log(`#${demand.id} 开始自动分析（run=${runId}${activeModel ? `，model=${activeModel}` : ''}）`);
+  let agentMeta = describeAgent(auto.command);
+  entry.auto = {
+    status: 'running',
+    attempts,
+    run_id: runId,
+    model: activeModel,
+    agent: agentMeta.agent,
+    agent_version: agentMeta.agent_version,
+    started_at: startedIso,
+    prompt: promptFile
+  };
+  log(`#${demand.id} 开始自动分析（run=${runId}，执行器 ${agentMeta.agent_label}${activeModel ? `，model=${activeModel}` : ''}）`);
 
   await safeReportRun(api, {
     run_id: runId,
@@ -310,6 +333,7 @@ async function analyzeDemand(
     status: 'running',
     attempt: attempts,
     model: activeModel || 'default',
+    ...toReportFields(agentMeta),
     started_at: startedIso
   });
 
@@ -320,6 +344,7 @@ async function analyzeDemand(
     overrideModel: activeModel,
     runId
   });
+  agentMeta = mergeAgentMeta(agentMeta, result.agent);
   let totalInputTokens = (result.usage && result.usage.input_tokens) || 0;
   let totalOutputTokens = (result.usage && result.usage.output_tokens) || 0;
   let parsed = parseAgentOutput(result.output);
@@ -347,6 +372,7 @@ async function analyzeDemand(
       overrideModel: activeModel,
       runId
     });
+    agentMeta = mergeAgentMeta(agentMeta, repairResult.agent);
     totalInputTokens += (repairResult.usage && repairResult.usage.input_tokens) || 0;
     totalOutputTokens += (repairResult.usage && repairResult.usage.output_tokens) || 0;
 
@@ -385,7 +411,6 @@ async function analyzeDemand(
     } catch (_err) {
       /* ignore */
     }
-    const gaveUp = attempts >= 2;
     const category =
       markdownValid && !parsed.ok
         ? 'CONTRACT_INVALID'
@@ -395,6 +420,12 @@ async function analyzeDemand(
             output: result.output,
             reason: `non_compliant_exit_${result.code}`
           });
+    // 瞬态失败（额度耗尽/限流/网络/超时）走独立的 retry_count，不占用正式尝试次数
+    const retryable = isRetryableFailure(category);
+    const retryExhausted = retryable && retryCount >= maxRetries;
+    const gaveUp = retryable ? retryExhausted : attempts >= 2;
+    const retryDelay = !gaveUp && retryable ? retryDelayMs(retryCount, category) : 0;
+    const nextRetryAt = retryDelay ? new Date(Date.now() + retryDelay).toISOString() : '';
     const snippet =
       (parsed.errorSummary ? `契约校验失败：\n${parsed.errorSummary}\n\n` : '') +
       (extractErrorSnippet(result.output, 30, 1600) ||
@@ -404,9 +435,18 @@ async function analyzeDemand(
       status: gaveUp ? 'gave_up' : 'failed',
       reason: `non_compliant_exit_${result.code}`,
       failure_category: category,
+      retryable,
+      retry_count: retryCount,
+      max_retries: maxRetries,
+      next_retry_at: nextRetryAt,
       attempts,
       run_id: runId,
       model: usedModel,
+      agent: agentMeta.agent,
+      agent_version: agentMeta.agent_version,
+      credits_used: Number(agentMeta.credits_used) || 0,
+      quota_exhausted: Boolean(agentMeta.quota_exhausted),
+      usage_source: agentMeta.usage_source,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
       log: result.logFile,
@@ -425,6 +465,14 @@ async function analyzeDemand(
       duration_ms: Date.now() - startedMs,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
+      agent: agentMeta.agent,
+      agent_version: agentMeta.agent_version,
+      credits_used: Number(agentMeta.credits_used) || 0,
+      quota_used: agentMeta.quota_used,
+      quota_total: agentMeta.quota_total,
+      quota_unit: agentMeta.quota_unit,
+      quota_exhausted: Boolean(agentMeta.quota_exhausted),
+      usage_source: agentMeta.usage_source,
       failure_category: category,
       error_snippet: snippet.slice(0, 2048),
       started_at: startedIso,
@@ -434,12 +482,15 @@ async function analyzeDemand(
     log(
       `#${demand.id} 自动分析输出不合规（exit=${result.code}，分类=${category}，JSON=${parsed.hasJson}，字数=${
         parsed.markdown.length
-      }），已释放认领，日志：${result.logFile}`
+      }）${gaveUp ? '，已达重试上限转人工' : retryable ? `，将在 ${Math.round(retryDelay / 60000)} 分钟后第 ${retryCount + 1}/${maxRetries} 次重试` : '，等待下次同步重试'}，已释放认领，日志：${result.logFile}`
     );
     return {
       ok: false,
       reason: 'output_not_compliant',
       failure_category: category,
+      retryable,
+      retry_count: retryCount,
+      next_retry_at: nextRetryAt,
       run_id: runId,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
@@ -473,6 +524,10 @@ async function analyzeDemand(
       attempts,
       run_id: runId,
       model: usedModel,
+      agent: agentMeta.agent,
+      agent_version: agentMeta.agent_version,
+      credits_used: Number(agentMeta.credits_used) || 0,
+      usage_source: agentMeta.usage_source,
       format_repaired: formatRepaired,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
@@ -493,6 +548,7 @@ async function analyzeDemand(
       duration_ms: Date.now() - startedMs,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
+      ...toReportFields(agentMeta),
       started_at: startedIso,
       finished_at: finishedIso
     });
@@ -515,6 +571,10 @@ async function analyzeDemand(
       reason: `submit_failed:${err.message}`,
       run_id: runId,
       model: usedModel,
+      agent: agentMeta.agent,
+      agent_version: agentMeta.agent_version,
+      credits_used: Number(agentMeta.credits_used) || 0,
+      usage_source: agentMeta.usage_source,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
       log: result.logFile,
@@ -532,6 +592,7 @@ async function analyzeDemand(
       duration_ms: Date.now() - startedMs,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
+      ...toReportFields(agentMeta),
       failure_category: 'MODEL_API_ERROR',
       error_snippet: extractErrorSnippet(err.message, 30, 2048),
       started_at: startedIso,

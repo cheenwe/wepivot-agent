@@ -299,9 +299,18 @@ wepivot install --editor cursor --user --project ~/workspace/project/<项目目�
 # WorkBuddy（用户级 ~/.workbuddy/mcp.json + 项目 AGENTS.md）
 wepivot install --editor workbuddy --user --project ~/workspace/project/<项目目录>
 
+# Qoder（用户级 ~/.qoder/mcp.json + 项目 .qoder/mcp.json + AGENTS.md）
+wepivot install --editor qoder --user --project ~/workspace/project/<项目目录>
+
 # 其它支持 MCP 的编辑器：打印通用 JSON，粘贴到它的 MCP 设置里
 wepivot install --editor generic
 ```
+
+> Trae 与 WorkBuddy 没有可回传结果的无头 CLI，属于「MCP 直连」模式：在编辑器里由 Agent 直接调用
+> `wepivot_claim_analysis` / `wepivot_submit_analysis` / `wepivot_claim_implementation` 等工具完成任务。
+> 需要守护进程无人值守自动执行时，仍使用 `cursor-agent` / `claude` / `codex` 作为自动分析、自动实施命令。
+> 可用 `wepivot auto --detect` 同时查看本机可用的无头 CLI 与可直连的编辑器。
+> 若在编辑器内置终端里执行 `wepivot install`，会自动规避 Electron Helper 路径，写入真实的 node 路径。
 
 写入的 MCP 配置形如：
 
@@ -357,6 +366,7 @@ wepivot profile add --name <连接名> --domain ... --token ... \
 | `wepivot alerts` | 查看最近的主动提醒 |
 | `wepivot approve --id 21` | 人工确认批准（需 `WEPIVOT_APPROVER_TOKEN`） |
 | `wepivot download --id 21 --attachment-id 5` | 下载附件 |
+| `wepivot create --title "..." [--description "..."]` | 新建需求（需平台开放 `POST /demands`，未上线时提示手动建单） |
 | `wepivot mcp [--profile x] [--project dir]` | MCP stdio 服务（编辑器调用） |
 | `wepivot install --editor ... [--profile x]` | 写编辑器 MCP 配置 + 规则 |
 | `wepivot service install\|uninstall\|status` | 后台常驻管理（macOS launchd） |
@@ -364,12 +374,32 @@ wepivot profile add --name <连接名> --domain ... --token ... \
 ## MCP 工具
 
 `wepivot_get_rules`、`wepivot_ping`、`wepivot_status`、`wepivot_list_demands`、`wepivot_get_demand`、
-`wepivot_claim_analysis`、`wepivot_submit_analysis`、`wepivot_estimate`、
+`wepivot_create_demand`、`wepivot_claim_analysis`、`wepivot_submit_analysis`、`wepivot_estimate`、
 `wepivot_claim_implementation`、`wepivot_work_logs`、`wepivot_complete_implementation`、
 `wepivot_release`、`wepivot_poll_events`、`wepivot_queue`、`wepivot_ack`、
 `wepivot_documents`、`wepivot_download_attachment`。
 
 409 冲突会以 `{ ok:false, conflict:true }` 返回，Agent 应立即跳过该需求。
+
+## 新建需求接口
+
+平台端 `POST /api/open/agent/demands`（spec 1.1.0 起）已实现，客户端按下面的契约调用：
+
+```json
+{
+  "title": "订单 Logo 支持 PDF 预览",
+  "description": "支持 Markdown 描述",
+  "priority": "high",
+  "demand_type": "feature"
+}
+```
+
+- 鉴权：`wpat_` Token，角色需为 `analyzer` 或 `all`；按连接所属项目落库（可用 `project_uuid` 指定项目）
+- `title` 必填；`demand_type` 默认 `feature`，`feature/bug` 会自动进入 `pending_analysis`，`task/other` 不自动纳管
+- `priority` 可选 `low/normal/high/urgent`
+- 成功返回 `{ demand: {...} }`（HTTP 201），可直接得到 `id` 与 `ai_stage`
+
+平台部署该端点后，`wepivot create` 与 MCP 工具 `wepivot_create_demand` 即可直接建单，daemon 会按事件自动进入分析流程；部署前调用会返回 404 并提示手动建单。
 
 ## 配置项（`~/.wepivot/config.json`）
 

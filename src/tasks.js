@@ -27,7 +27,9 @@ const EDITOR_APPS = {
   'trae-cn': 'Trae CN',
   cursor: 'Cursor',
   code: 'Visual Studio Code',
-  vscode: 'Visual Studio Code'
+  vscode: 'Visual Studio Code',
+  workbuddy: 'WorkBuddy',
+  'workbuddy-ai': 'WorkBuddy AI'
 };
 
 const STAGE_ACTIONS = {

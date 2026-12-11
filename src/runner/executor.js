@@ -13,6 +13,7 @@ const { spawn } = require('child_process');
 const { ensureDir } = require('../config/loader');
 const { getRuntimePaths } = require('../daemon/scheduler');
 const { extractTokenUsage, recordUsage } = require('../finops/tracker');
+const { describeAgent, describeAgentWithUsage } = require('./agent_identity');
 
 const activeChildren = new Set();
 
@@ -174,7 +175,7 @@ function buildSafeSpawnSpec(rawCommand, { promptFile, overrideModel } = {}) {
   return { bin, args, useStdin, model: effectiveModel };
 }
 
-function buildRuntimeEnv(cfg, { demandId, promptFile, logFile, overrideModel, runId } = {}) {
+function buildRuntimeEnv(cfg, { demandId, promptFile, logFile, overrideModel, runId, agent } = {}) {
   return {
     ...process.env,
     PATH: [
@@ -192,6 +193,8 @@ function buildRuntimeEnv(cfg, { demandId, promptFile, logFile, overrideModel, ru
     WEPIVOT_LOG_FILE: logFile || '',
     WEPIVOT_DOMAIN: cfg.domain || '',
     WEPIVOT_RUN_ID: runId || '',
+    WEPIVOT_AGENT: (agent && agent.agent) || 'unknown',
+    WEPIVOT_AGENT_LABEL: (agent && agent.agent_label) || '',
     ...(overrideModel ? { WEPIVOT_OVERRIDE_MODEL: String(overrideModel) } : {})
   };
 }
@@ -224,6 +227,7 @@ function executeAgentCli(cfg, {
   stage = ''
 }) {
   const spec = buildSafeSpawnSpec(command, { promptFile, overrideModel });
+  const agent = describeAgent(command);
   const logFile = runtimeLogPath(cfg, demandId, logPrefix);
   const fd = fs.openSync(logFile, 'w');
   const startedAt = Date.now();
@@ -240,7 +244,7 @@ function executeAgentCli(cfg, {
       cwd: workspace || cfg.workspace || process.cwd(),
       detached: true,
       stdio: [spec.useStdin ? 'pipe' : 'ignore', fd, fd],
-      env: buildRuntimeEnv(cfg, { demandId, promptFile, logFile, overrideModel, runId })
+      env: buildRuntimeEnv(cfg, { demandId, promptFile, logFile, overrideModel, runId, agent })
     });
 
     activeChildren.add(child);
@@ -275,13 +279,22 @@ function executeAgentCli(cfg, {
       if (extraErr) output = `${output}\n${extraErr}`.trim();
       const durationMs = Date.now() - startedAt;
       const usage = extractTokenUsage(output, content);
+      const agentMeta = describeAgentWithUsage(command, output);
       try {
         if (cfg && cfg.name) {
           recordUsage(cfg.name, {
             model: spec.model,
+            agent: agentMeta.agent,
+            agent_label: agentMeta.agent_label,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             estimated: usage.estimated,
+            credits_used: agentMeta.credits_used,
+            quota_used: agentMeta.quota_used,
+            quota_total: agentMeta.quota_total,
+            quota_unit: agentMeta.quota_unit,
+            quota_exhausted: agentMeta.quota_exhausted,
+            usage_source: agentMeta.usage_source,
             duration_ms: durationMs,
             succeeded: code === 0 && !timedOut,
             stage: stage || (String(logPrefix).startsWith('implement') ? 'implementation' : 'analysis'),
@@ -298,7 +311,8 @@ function executeAgentCli(cfg, {
         logFile,
         model: spec.model,
         durationMs,
-        usage
+        usage,
+        agent: agentMeta
       });
     };
 
@@ -325,8 +339,10 @@ function classifyFailure({ timedOut = false, code = 0, output = '', reason = '' 
   if (r.includes('budget_exceeded') || r.includes('预算熔断')) return 'BUDGET_EXCEEDED';
   if (r.includes('verify')) return 'VERIFY_FAILED';
   if (r.includes('no_code_change') || r.includes('未检测到代码改动')) return 'NO_CODE_CHANGE';
+  // Agent 明确拒绝执行属于任务本身不可自动处理，重试无意义
+  if (/请确认|需要您|无法执行|无法完成|被拒绝|暂无法|无法调用/.test(out)) return 'CONTRACT_INVALID';
   if (
-    /(429|rate limit|quota|insufficient_quota|unauthorized|invalid_api_key|api error|overloaded|502|503|504|ECONNREFUSED|ETIMEDOUT|fetch failed)/i.test(
+    /(429|rate limit|usage limit|weekly usage|quota|insufficient_quota|unauthorized|invalid_api_key|api error|overloaded|502|503|504|ECONNREFUSED|ETIMEDOUT|fetch failed)/i.test(
       out
     )
   ) {
@@ -339,6 +355,23 @@ function classifyFailure({ timedOut = false, code = 0, output = '', reason = '' 
   return 'CONTRACT_INVALID';
 }
 
+// 可自动重试的瞬态失败：额度耗尽 / 限流 / 网络 / 超时 / CLI 启动失败。
+// 这类错误不代表任务本身有问题，换账号、恢复额度或网络恢复后应自动继续。
+const RETRYABLE_FAILURES = new Set(['MODEL_API_ERROR', 'CLI_TIMEOUT']);
+
+// 重试退避：前几次快速探测，之后最长每小时一次，避免额度长时间未恢复时刷日志。
+const RETRY_BACKOFF_MINUTES = [2, 5, 10, 20, 30, 60];
+
+function isRetryableFailure(category) {
+  return RETRYABLE_FAILURES.has(String(category || ''));
+}
+
+function retryDelayMs(attempt, category) {
+  if (!isRetryableFailure(category)) return 0;
+  const idx = Math.min(Math.max(Number(attempt) || 1, 1), RETRY_BACKOFF_MINUTES.length) - 1;
+  return RETRY_BACKOFF_MINUTES[idx] * 60 * 1000;
+}
+
 module.exports = {
   executeAgentCli,
   buildSafeSpawnSpec,
@@ -348,5 +381,8 @@ module.exports = {
   runtimeLogPath,
   runtimePromptPath,
   extractErrorSnippet,
-  classifyFailure
+  classifyFailure,
+  isRetryableFailure,
+  retryDelayMs,
+  RETRY_BACKOFF_MINUTES
 };

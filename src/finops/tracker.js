@@ -145,12 +145,36 @@ function emptyDayBucket(dateStr) {
     output_tokens: 0,
     total_tokens: 0,
     estimated_cost_usd: 0,
+    credits_used: 0,
     duration_ms: 0,
     runs: 0,
     succeeded: 0,
     failed: 0,
     estimated_runs: 0,
-    models: {}
+    quota_exhausted_runs: 0,
+    models: {},
+    agents: {}
+  };
+}
+
+function emptyAgentBucket(agent, label) {
+  return {
+    agent,
+    label: label || agent,
+    runs: 0,
+    succeeded: 0,
+    failed: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    total_tokens: 0,
+    credits_used: 0,
+    estimated_cost_usd: 0,
+    duration_ms: 0,
+    quota_used: null,
+    quota_total: null,
+    quota_unit: '',
+    quota_exhausted_runs: 0,
+    usage_source: 'unknown'
   };
 }
 
@@ -183,9 +207,17 @@ function recordUsage(
   profile,
   {
     model = 'default',
+    agent = 'unknown',
+    agent_label = '',
     input_tokens = 0,
     output_tokens = 0,
     estimated = false,
+    credits_used = null,
+    quota_used = null,
+    quota_total = null,
+    quota_unit = '',
+    quota_exhausted = false,
+    usage_source = 'unknown',
     duration_ms = 0,
     succeeded = true,
     stage = '',
@@ -200,6 +232,8 @@ function recordUsage(
   const totTok = inTok + outTok;
   const durMs = Math.max(0, Math.round(Number(duration_ms) || 0));
   const modelKey = String(model || 'default').trim() || 'default';
+  const agentKey = String(agent || 'unknown').trim() || 'unknown';
+  const credits = Math.max(0, Number(credits_used) || 0);
   const costUsd = estimateCostUsd(modelKey, inTok, outTok);
 
   const store = loadUsageStore(profile);
@@ -208,11 +242,35 @@ function recordUsage(
   bucket.output_tokens += outTok;
   bucket.total_tokens += totTok;
   bucket.estimated_cost_usd = Math.round((bucket.estimated_cost_usd + costUsd) * 1_000_000) / 1_000_000;
+  bucket.credits_used = Math.round(((Number(bucket.credits_used) || 0) + credits) * 100) / 100;
   bucket.duration_ms += durMs;
   bucket.runs += 1;
   if (succeeded) bucket.succeeded += 1;
   else bucket.failed += 1;
   if (estimated) bucket.estimated_runs += 1;
+  if (quota_exhausted) bucket.quota_exhausted_runs = (Number(bucket.quota_exhausted_runs) || 0) + 1;
+
+  // 按执行器维度聚合（Cursor / Trae / WorkBuddy / Qoder / Claude ...），供页面区分是谁执行的
+  bucket.agents = bucket.agents || {};
+  const ab = bucket.agents[agentKey] || emptyAgentBucket(agentKey, agent_label);
+  if (agent_label) ab.label = agent_label;
+  ab.runs += 1;
+  if (succeeded) ab.succeeded += 1;
+  else ab.failed += 1;
+  ab.input_tokens += inTok;
+  ab.output_tokens += outTok;
+  ab.total_tokens += totTok;
+  ab.credits_used = Math.round(((Number(ab.credits_used) || 0) + credits) * 100) / 100;
+  ab.estimated_cost_usd = Math.round(((Number(ab.estimated_cost_usd) || 0) + costUsd) * 1_000_000) / 1_000_000;
+  ab.duration_ms += durMs;
+  if (quota_exhausted) ab.quota_exhausted_runs += 1;
+  if (quota_total !== null && quota_total !== undefined) {
+    ab.quota_used = Number(quota_used);
+    ab.quota_total = Number(quota_total);
+    ab.quota_unit = quota_unit || 'credits';
+  }
+  if (usage_source && usage_source !== 'unknown') ab.usage_source = usage_source;
+  bucket.agents[agentKey] = ab;
 
   bucket.models = bucket.models || {};
   const m = bucket.models[modelKey] || {
@@ -244,6 +302,10 @@ function recordUsage(
     stage,
     demand_id,
     model: modelKey,
+    agent: agentKey,
+    credits_used: credits,
+    quota_exhausted: Boolean(quota_exhausted),
+    usage_source: usage_source || 'unknown',
     input_tokens: inTok,
     output_tokens: outTok,
     total_tokens: totTok,
@@ -278,11 +340,35 @@ function getGlobalTodayUsage(date = todayKey()) {
     agg.output_tokens += b.output_tokens;
     agg.total_tokens += b.total_tokens;
     agg.estimated_cost_usd = Math.round((agg.estimated_cost_usd + b.estimated_cost_usd) * 1_000_000) / 1_000_000;
+    agg.credits_used = Math.round(((Number(agg.credits_used) || 0) + (Number(b.credits_used) || 0)) * 100) / 100;
+    agg.quota_exhausted_runs = (Number(agg.quota_exhausted_runs) || 0) + (Number(b.quota_exhausted_runs) || 0);
     agg.duration_ms += b.duration_ms;
     agg.runs += b.runs;
     agg.succeeded += b.succeeded;
     agg.failed += b.failed;
     agg.estimated_runs += b.estimated_runs;
+    agg.agents = agg.agents || {};
+    for (const [key, value] of Object.entries(b.agents || {})) {
+      const exist = agg.agents[key] || emptyAgentBucket(key, value.label);
+      exist.runs += value.runs || 0;
+      exist.succeeded += value.succeeded || 0;
+      exist.failed += value.failed || 0;
+      exist.input_tokens += value.input_tokens || 0;
+      exist.output_tokens += value.output_tokens || 0;
+      exist.total_tokens += value.total_tokens || 0;
+      exist.credits_used = Math.round(((Number(exist.credits_used) || 0) + (Number(value.credits_used) || 0)) * 100) / 100;
+      exist.estimated_cost_usd =
+        Math.round(((Number(exist.estimated_cost_usd) || 0) + (Number(value.estimated_cost_usd) || 0)) * 1_000_000) / 1_000_000;
+      exist.duration_ms += value.duration_ms || 0;
+      exist.quota_exhausted_runs += value.quota_exhausted_runs || 0;
+      if (value.quota_total !== null && value.quota_total !== undefined) {
+        exist.quota_used = value.quota_used;
+        exist.quota_total = value.quota_total;
+        exist.quota_unit = value.quota_unit || exist.quota_unit;
+      }
+      if (value.usage_source && value.usage_source !== 'unknown') exist.usage_source = value.usage_source;
+      agg.agents[key] = exist;
+    }
   }
   agg.avg_duration_ms = agg.runs > 0 ? Math.round(agg.duration_ms / agg.runs) : 0;
   return agg;

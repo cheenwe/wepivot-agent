@@ -17,6 +17,8 @@ const { implementDemand } = require('../runner/implementer');
 const { sendAlert } = require('../alerts');
 const { getGlobalSemaphore, getNodeId, generateRunId, ensureRuntimeDirs } = require('./scheduler');
 const { checkBudget } = require('../finops/tracker');
+const { flushReleased } = require('../release');
+const { describeAgent, toReportFields } = require('../runner/agent_identity');
 
 function stamp() {
   const d = new Date();
@@ -98,6 +100,7 @@ function createProfileWorker(cfg, semaphore) {
     const dedupeKey = `${budget.date}:${stage}:${demandId}`;
     if (!budgetReportedToday.has(dedupeKey)) {
       budgetReportedToday.add(dedupeKey);
+      const stageCfg = stage === 'implementation' ? cfg.auto_implementation : cfg.auto_analysis;
       try {
         await api.reportRun({
           run_id: generateRunId(),
@@ -114,6 +117,7 @@ function createProfileWorker(cfg, semaphore) {
           duration_ms: 0,
           input_tokens: 0,
           output_tokens: 0,
+          ...toReportFields(describeAgent((stageCfg && stageCfg.command) || '')),
           failure_category: 'BUDGET_EXCEEDED',
           error_snippet: budget.reason,
           started_at: new Date().toISOString(),
@@ -131,7 +135,12 @@ function createProfileWorker(cfg, semaphore) {
     const key = String(demandId);
     if (autoPending.has(key)) return;
     const entry = state.queue[key];
-    if (!force && entry && entry.auto && ['submitted', 'skipped', 'gave_up'].includes(entry.auto.status)) return;
+    if (!force && entry && entry.auto) {
+      if (['submitted', 'skipped', 'gave_up'].includes(entry.auto.status)) return;
+      // 瞬态失败（额度/限流/网络）按退避时间等待，未到点不重复拉起 Agent
+      const nextAt = entry.auto.next_retry_at ? Date.parse(entry.auto.next_retry_at) : 0;
+      if (nextAt && Date.now() < nextAt) return;
+    }
     if (force && entry && entry.auto) {
       entry.auto = { ...entry.auto, status: 'retrying' };
     }
@@ -195,7 +204,11 @@ function createProfileWorker(cfg, semaphore) {
     const key = String(demandId);
     if (implPending.has(key)) return;
     const entry = state.queue[key];
-    if (!force && entry && entry.impl && ['completed', 'skipped', 'gave_up'].includes(entry.impl.status)) return;
+    if (!force && entry && entry.impl) {
+      if (['completed', 'skipped', 'gave_up'].includes(entry.impl.status)) return;
+      const nextAt = entry.impl.next_retry_at ? Date.parse(entry.impl.next_retry_at) : 0;
+      if (nextAt && Date.now() < nextAt) return;
+    }
     if (force && entry && entry.impl) {
       entry.impl = { ...entry.impl, status: 'retrying' };
     }
@@ -432,6 +445,23 @@ function createProfileWorker(cfg, semaphore) {
     }
   };
 
+  // 到期的瞬态失败重试：不必等下一次 5 分钟对账，按 next_retry_at 准时拉起
+  const runDueRetries = () => {
+    const now = Date.now();
+    for (const [id, entry] of Object.entries(state.queue || {})) {
+      try {
+        if (entry.auto && entry.auto.next_retry_at && Date.parse(entry.auto.next_retry_at) <= now) {
+          scheduleAuto(id, entry.card);
+        }
+        if (entry.impl && entry.impl.next_retry_at && Date.parse(entry.impl.next_retry_at) <= now) {
+          scheduleImplement(id, entry.card);
+        }
+      } catch (err) {
+        log(`重试调度失败：#${id} ${err.message}`);
+      }
+    }
+  };
+
   return {
     cfg,
     api,
@@ -440,6 +470,7 @@ function createProfileWorker(cfg, semaphore) {
     refreshRulesIfNeeded,
     recoverStale: () => recoverStaleRuns(api, cfg, state, log),
     runSync,
+    runDueRetries,
     handleTaskDispatch,
     handleRunRetry,
     runLongPollingFallback
@@ -490,6 +521,16 @@ async function runDaemons(configs) {
 
   if (!workers.length) return;
 
+  // 发版回写：轮询本机发版记录，给对应任务补「已发版」标签（平台接口未上线时自动排队）
+  const flushRelease = () => {
+    if (ctx.stopping) return;
+    for (const w of workers) {
+      flushReleased(w.api, w.cfg, w.state, w.log).catch((err) => w.log(`[release] 标记失败：${err.message}`));
+    }
+  };
+  const releaseTimer = setInterval(flushRelease, 30 * 1000);
+  flushRelease();
+
   // 按 (domain, token) 分组：同源同 Token 的所有项目复用同一条 SSE 长连接！
   const groups = new Map();
   for (const worker of workers) {
@@ -536,6 +577,12 @@ async function runDaemons(configs) {
         w.log(`[sync] 首次对账失败：${err.message}`);
       }
     }
+
+    // 每 30 秒检查到期重试（额度/限流/网络类失败按 next_retry_at 退避后自动继续）
+    const retryTimer = setInterval(() => {
+      if (ctx.stopping) return;
+      for (const w of groupWorkers) w.runDueRetries();
+    }, 30 * 1000);
 
     let fellBack = false;
     let lastHeartbeatWriteAt = 0;
@@ -600,6 +647,7 @@ async function runDaemons(configs) {
         }
       } finally {
         clearInterval(syncTimer);
+        clearInterval(retryTimer);
       }
     })();
 
@@ -609,6 +657,7 @@ async function runDaemons(configs) {
   try {
     await Promise.all(groupTasks);
   } finally {
+    clearInterval(releaseTimer);
     for (const name of lockedProfiles) releaseLock(name);
   }
 }

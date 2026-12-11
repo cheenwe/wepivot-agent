@@ -273,6 +273,12 @@ async function refreshStatus() {
       finops.input_tokens || 0
     )} / 输出 ${formatTokensShort(finops.output_tokens || 0)}，共 ${finops.runs || 0} 次）`,
     `今日均耗：${formatDurationShort(finops.avg_duration_ms || 0)}  |  预算状态：${finops.budget_status || '未限额'}`,
+    finops.credits_used ? `今日积分消耗：${finops.credits_used}` : '',
+    Object.values(finops.agents || {}).length
+      ? `执行器：${Object.values(finops.agents || {})
+          .map((a) => `${a.label || a.agent} ${a.runs} 次`)
+          .join('、')}`
+      : '',
     budgetExceeded && finops.budget_reason ? `熔断原因：${finops.budget_reason}` : '',
     `心跳：${data.heartbeat_at || '-'}${stale ? '（已落后，请检查日志）' : ''}`,
     `自动分析：${data.auto_analysis && data.auto_analysis.enabled ? '已开启' : '未开启'}`,

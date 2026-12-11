@@ -95,8 +95,8 @@ class WepivotApi {
     return data && (data.demand || data.data || data) ? data.demand || data.data || data : data;
   }
 
-  claimAnalysis(id) {
-    return this.request('POST', `/demands/${id}/claim_analysis`, { body: {} });
+  claimAnalysis(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/claim_analysis`, { body: payload });
   }
 
   submitAnalysis(id, payload) {
@@ -107,8 +107,8 @@ class WepivotApi {
     return this.request('POST', `/demands/${id}/estimate`, { body: payload });
   }
 
-  claimImplementation(id) {
-    return this.request('POST', `/demands/${id}/claim_implementation`, { body: {} });
+  claimImplementation(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/claim_implementation`, { body: payload });
   }
 
   workLogs(id, payload) {
@@ -121,6 +121,16 @@ class WepivotApi {
 
   release(id, note) {
     return this.request('POST', `/demands/${id}/release`, { body: { note } });
+  }
+
+  // 任务标签：平台接口上线后生效（当前规范尚未包含该端点，404 时由调用方排队重试）
+  addDemandTags(id, tags) {
+    return this.request('POST', `/demands/${id}/tags`, { body: { tags, append: true } });
+  }
+
+  // 新建需求：平台接口上线后生效（当前规范未包含该端点，404 时由调用方提示手动建单）
+  createDemand(payload) {
+    return this.request('POST', '/demands', { body: payload });
   }
 
   // 人工审批：需用 approver 角色密钥实例化 WepivotApi，普通 Token 会被平台 403

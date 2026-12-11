@@ -8,8 +8,18 @@ const { WepivotApi } = require('./api');
 const { loadState, saveState, readPid, isRunning } = require('./state');
 const { ensureRules } = require('./rules');
 const { ensureDir } = require('./config');
+const { getNodeId, generateRunId } = require('./daemon/scheduler');
+const { detectAgent, toReportFields } = require('./runner/agent_identity');
 
 const PROTOCOL_VERSION = '2024-11-05';
+
+// MCP 直连场景（Trae / Cursor / WorkBuddy / Qoder）没有本地子进程，
+// 执行器身份来自 MCP initialize 的 clientInfo，用于 run 上报与监控台展示
+const mcpClient = {
+  agent: 'unknown',
+  agent_label: '',
+  agent_version: ''
+};
 
 const TOOLS = [
   {
@@ -52,11 +62,29 @@ const TOOLS = [
     }
   },
   {
+    name: 'wepivot_create_demand',
+    description:
+      '新建需求（需要平台开放 POST /demands；接口未上线时返回 404，请改为在平台手动建单）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: '需求标题（必填）' },
+        description: { type: 'string', description: '需求描述（支持 Markdown）' },
+        priority: { type: 'string', description: '优先级，如 high / medium / low（可选）' },
+        demand_type: { type: 'string', description: '需求类型，如 feature / task / bug（可选）' }
+      },
+      required: ['title']
+    }
+  },
+  {
     name: 'wepivot_claim_analysis',
     description: '原子认领需求分析（409 表示已被其他 Agent 抢占，必须立即跳过）',
     inputSchema: {
       type: 'object',
-      properties: { id: { type: ['integer', 'string'] } },
+      properties: {
+        id: { type: ['integer', 'string'] },
+        model: { type: 'string', description: '本次分析使用的模型（可选，用于监控台统计）' }
+      },
       required: ['id']
     }
   },
@@ -99,7 +127,10 @@ const TOOLS = [
     description: '原子认领实施（看板推进为进行中；409 立即跳过）。只有 ai_stage=approved 才允许',
     inputSchema: {
       type: 'object',
-      properties: { id: { type: ['integer', 'string'] } },
+      properties: {
+        id: { type: ['integer', 'string'] },
+        model: { type: 'string', description: '本次实施使用的模型（可选，用于监控台统计）' }
+      },
       required: ['id']
     }
   },
@@ -188,6 +219,22 @@ const TOOLS = [
     }
   },
   {
+    name: 'wepivot_report_usage',
+    description: '登记本任务实际消耗的积分 / 额度（MCP 直连无法读取 CLI 输出时使用），用于监控台展示',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: ['integer', 'string'] },
+        credits_used: { type: 'number', description: '本次任务消耗的积分数' },
+        quota_used: { type: 'number', description: '额度已用（可选）' },
+        quota_total: { type: 'number', description: '额度总量（可选）' },
+        quota_unit: { type: 'string', description: '额度单位：credits / requests / usd / percent' },
+        note: { type: 'string' }
+      },
+      required: ['id']
+    }
+  },
+  {
     name: 'wepivot_download_attachment',
     description: '下载需求附件到本地（默认 inbox/attachments/<demand_id>/）',
     inputSchema: {
@@ -216,6 +263,107 @@ function asArray(value) {
 }
 
 function createHandlers(cfg, api) {
+  // 执行器身份 + 积分额度上报（MCP 直连场景由编辑器侧会话驱动，无本地 CLI 输出可解析）
+  const agentFields = (extra = {}) =>
+    toReportFields({
+      agent: mcpClient.agent,
+      agent_label: mcpClient.agent_label,
+      agent_version: mcpClient.agent_version,
+      credits_used: extra.credits_used,
+      quota_used: extra.quota_used === undefined ? null : extra.quota_used,
+      quota_total: extra.quota_total === undefined ? null : extra.quota_total,
+      quota_unit: extra.quota_unit || '',
+      usage_source: extra.usage_source || (extra.credits_used ? 'mcp-report' : 'unknown')
+    });
+
+  const agentDisplayName = () =>
+    mcpClient.agent_label ? `${cfg.label || cfg.name}（${mcpClient.agent_label}）` : cfg.label || cfg.name;
+
+  const reportRun = async (payload) => {
+    try {
+      await api.reportRun({ project_uuid: cfg.project_uuid, node_id: getNodeId(), ...payload });
+    } catch (_err) {
+      /* 监控上报失败不阻塞工具调用 */
+    }
+  };
+
+  const readMcpRun = (demandId) => {
+    const state = loadState(cfg.name);
+    const entry = state.queue[String(demandId)];
+    return entry ? { run: entry.mcp_run || null, usage: entry.mcp_usage || null } : { run: null, usage: null };
+  };
+
+  const writeMcpEntry = (demandId, patch) => {
+    const state = loadState(cfg.name);
+    const key = String(demandId);
+    const entry = state.queue[key] || (state.queue[key] = {});
+    Object.assign(entry, patch);
+    saveState(cfg.name, state);
+    return entry;
+  };
+
+  const startRun = async (demandId, stage, model) => {
+    const run = {
+      run_id: generateRunId(),
+      stage,
+      model: model || 'default',
+      attempt: 1,
+      status: 'running',
+      started_at: new Date().toISOString()
+    };
+    writeMcpEntry(demandId, { mcp_run: run });
+    await reportRun({
+      run_id: run.run_id,
+      demand_id: demandId,
+      stage,
+      status: 'running',
+      attempt: 1,
+      model: run.model,
+      ...agentFields(),
+      started_at: run.started_at
+    });
+    return run;
+  };
+
+  const finishRun = async (demandId, status, extra = {}) => {
+    const { run: existing, usage } = readMcpRun(demandId);
+    const run = existing && existing.run_id
+      ? existing
+      : {
+          run_id: generateRunId(),
+          stage: extra.stage || 'analysis',
+          model: extra.model || 'default',
+          attempt: 1,
+          status: 'running',
+          started_at: new Date().toISOString()
+        };
+    const startedMs = Date.parse(run.started_at) || Date.now();
+    const finishedIso = new Date().toISOString();
+    const credits = extra.credits_used !== undefined ? extra.credits_used : usage && usage.credits_used;
+    const payload = {
+      run_id: run.run_id,
+      demand_id: demandId,
+      stage: run.stage,
+      status,
+      attempt: run.attempt || 1,
+      model: extra.model || run.model,
+      duration_ms: Math.max(0, Date.now() - startedMs),
+      ...agentFields({
+        credits_used: credits,
+        quota_used: extra.quota_used !== undefined ? extra.quota_used : usage && usage.quota_used,
+        quota_total: extra.quota_total !== undefined ? extra.quota_total : usage && usage.quota_total,
+        quota_unit: extra.quota_unit || (usage && usage.quota_unit) || ''
+      }),
+      started_at: run.started_at,
+      finished_at: finishedIso
+    };
+    if (extra.failure_category) payload.failure_category = extra.failure_category;
+    if (extra.error_snippet) payload.error_snippet = extra.error_snippet;
+    await reportRun(payload);
+    writeMcpEntry(demandId, { mcp_run: { ...run, status, finished_at: finishedIso } });
+    return payload;
+  };
+
   return {
     wepivot_ping: async () => api.ping(),
 
@@ -240,6 +388,11 @@ function createHandlers(cfg, api) {
         profile: cfg.name,
         label: cfg.label,
         project_uuid: cfg.project_uuid,
+        mcp_client: {
+          agent: mcpClient.agent,
+          agent_label: mcpClient.agent_label,
+          agent_version: mcpClient.agent_version
+        },
         daemon_running: isRunning(pid),
         pid: pid || null,
         cursor: state.cursor,
@@ -257,24 +410,52 @@ function createHandlers(cfg, api) {
 
     wepivot_get_demand: async (args) => api.getDemand(args.id),
 
-    wepivot_claim_analysis: async (args) => api.claimAnalysis(args.id),
+    wepivot_create_demand: async (args) => {
+      if (!args.title) throw new Error('缺少标题 title');
+      const payload = { title: String(args.title), description: String(args.description || '') };
+      if (args.priority) payload.priority = String(args.priority);
+      if (args.demand_type) payload.demand_type = String(args.demand_type);
+      try {
+        return await api.createDemand(payload);
+      } catch (err) {
+        if (err.status === 404 || err.status === 405) {
+          throw new Error(
+            `平台暂未提供新建需求接口（HTTP ${err.status}），请先在平台手动建单；接口上线后此工具自动可用`
+          );
+        }
+        throw err;
+      }
+    },
+
+    wepivot_claim_analysis: async (args) => {
+      const res = await api.claimAnalysis(args.id, { agent_name: agentDisplayName() });
+      await startRun(args.id, 'analysis', args.model);
+      return res;
+    },
 
     wepivot_submit_analysis: async (args) => {
       const payload = {
         analysis_markdown: args.analysis_markdown,
         note: args.note || '已完成分析并提出修改方案，等待批准',
-        proposed_changes: asArray(args.proposed_changes)
+        proposed_changes: asArray(args.proposed_changes),
+        agent_name: agentDisplayName()
       };
       if (args.estimated_hours !== undefined) payload.estimated_hours = args.estimated_hours;
       if (args.create_document !== undefined) payload.create_document = args.create_document;
       if (args.document_folder_name) payload.document_folder_name = args.document_folder_name;
-      return api.submitAnalysis(args.id, payload);
+      const res = await api.submitAnalysis(args.id, payload);
+      await finishRun(args.id, 'succeeded', { stage: 'analysis' });
+      return res;
     },
 
     wepivot_estimate: async (args) =>
       api.estimate(args.id, { estimated_hours: args.estimated_hours, note: args.note }),
 
-    wepivot_claim_implementation: async (args) => api.claimImplementation(args.id),
+    wepivot_claim_implementation: async (args) => {
+      const res = await api.claimImplementation(args.id, { agent_name: agentDisplayName() });
+      await startRun(args.id, 'implementation', args.model);
+      return res;
+    },
 
     wepivot_work_logs: async (args) =>
       api.workLogs(args.id, {
@@ -287,14 +468,50 @@ function createHandlers(cfg, api) {
     wepivot_complete_implementation: async (args) => {
       const payload = {
         implementation_summary: args.implementation_summary,
-        public_note: args.public_note
+        public_note: args.public_note,
+        agent_name: agentDisplayName()
       };
       if (args.actual_hours !== undefined) payload.actual_hours = args.actual_hours;
       if (args.artifacts) payload.artifacts = args.artifacts;
-      return api.completeImplementation(args.id, payload);
+      const res = await api.completeImplementation(args.id, payload);
+      await finishRun(args.id, 'succeeded', { stage: 'implementation' });
+      return res;
     },
 
-    wepivot_release: async (args) => api.release(args.id, args.note || ''),
+    wepivot_release: async (args) => {
+      const res = await api.release(args.id, args.note || '');
+      const { run } = readMcpRun(args.id);
+      if (run && run.status === 'running') {
+        await finishRun(args.id, 'failed', { error_snippet: args.note || '任务已释放，未完成' });
+      }
+      return res;
+    },
+
+    wepivot_report_usage: async (args) => {
+      const usage = {
+        credits_used: args.credits_used !== undefined ? Number(args.credits_used) : 0,
+        quota_used: args.quota_used !== undefined ? Number(args.quota_used) : null,
+        quota_total: args.quota_total !== undefined ? Number(args.quota_total) : null,
+        quota_unit: args.quota_unit || '',
+        note: args.note || '',
+        at: new Date().toISOString()
+      };
+      writeMcpEntry(args.id, { mcp_usage: usage });
+      const { run } = readMcpRun(args.id);
+      if (run && run.status === 'running') {
+        await reportRun({
+          run_id: run.run_id,
+          demand_id: args.id,
+          stage: run.stage,
+          status: 'running',
+          attempt: run.attempt || 1,
+          model: run.model,
+          ...agentFields(usage),
+          started_at: run.started_at
+        });
+      }
+      return { ok: true, id: args.id, usage, agent: mcpClient.agent || 'unknown' };
+    },
 
     wepivot_poll_events: async (args) =>
       api.events(args.after_id || 'latest', args.wait_seconds || 20),
@@ -375,6 +592,7 @@ function buildInstructions(cfg, rulesText) {
     '3. 先认领（wepivot_claim_analysis / wepivot_claim_implementation）再动手；返回 409 立即跳过。',
     '4. 只有 ai_stage=approved 才能改代码；awaiting_approval / rejected / pending_analysis 阶段禁止改代码。',
     '5. 实施须真实跑语法检查、单测与前端构建，登记工时后再 complete_implementation；public_note 禁止出现代码路径。',
+    '6. 你的编辑器身份会被自动记录到 AI 研发监控台；若知道本次任务消耗的积分/额度，可调用 wepivot_report_usage { id, credits_used, quota_used, quota_total, quota_unit } 登记。',
     '',
     '## 平台规则全文（最高优先级，逐条执行）',
     ''
@@ -412,6 +630,15 @@ function startMcp(cfg) {
 
     try {
       if (method === 'initialize') {
+        // 记录 MCP 客户端身份（Trae / Cursor / WorkBuddy / Qoder），用于 run 上报中的执行器标识
+        const clientInfo = (params && params.clientInfo) || {};
+        const detected = detectAgent(
+          [clientInfo.name, clientInfo.title, process.env.WEPIVOT_AGENT].filter(Boolean).join(' ')
+        );
+        mcpClient.agent = detected.key;
+        mcpClient.agent_label = detected.label;
+        mcpClient.agent_version = String(clientInfo.version || '');
+        writeLog(`MCP 客户端：${clientInfo.name || 'unknown'} ${clientInfo.version || ''} → 执行器 ${detected.key}`);
         // 连接后第一步：把平台下发的 Agent 规则直接注入会话，确保后续实施按规则执行
         try {
           const rules = await ensureRules(cfg, api);
