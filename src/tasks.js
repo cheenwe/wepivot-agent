@@ -23,6 +23,8 @@ const AI_STAGE_LABELS = {
 };
 
 const EDITOR_APPS = {
+  antigravity: 'Antigravity',
+  agy: 'Antigravity',
   trae: 'Trae',
   'trae-cn': 'Trae CN',
   cursor: 'Cursor',

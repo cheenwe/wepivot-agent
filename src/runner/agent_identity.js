@@ -9,6 +9,7 @@ const { execFileSync } = require('child_process');
 
 // 识别优先级：越靠前越具体，避免 "cursor" 误判为 "c" 等宽泛规则
 const AGENT_CATALOG = [
+  { key: 'antigravity', label: 'Antigravity', patterns: [/^agy$/i, /^antigravity$/i, /\bagy\b/i, /antigravity/i] },
   { key: 'cursor', label: 'Cursor', patterns: [/^cursor-agent$/i, /^cursor$/i, /cursor-agent/i] },
   { key: 'trae', label: 'Trae', patterns: [/^trae/i, /trae[-_]?cli/i, /trae[-_]?agent/i] },
   { key: 'workbuddy', label: 'WorkBuddy', patterns: [/^workbuddy/i, /work[-_]?buddy/i] },
@@ -57,7 +58,12 @@ function detectAgent(command) {
   const baseBin = bin ? path.basename(bin) : '';
   const matched = (baseBin && matchAgentByText(baseBin)) || matchAgentByText(String(command || '')) || envAgent;
   if (!matched) return { ...UNKNOWN_AGENT, bin: baseBin };
-  return { key: matched.key, label: matched.label, bin: baseBin };
+  // 兼容旧版 sh -c 'agy ...' 包装命令：还原真实可执行名 agy 以便读取版本
+  let resolvedBin = baseBin;
+  if (matched.key === 'antigravity' && (!resolvedBin || /^(?:sh|bash|zsh)$/i.test(resolvedBin))) {
+    resolvedBin = 'agy';
+  }
+  return { key: matched.key, label: matched.label, bin: resolvedBin };
 }
 
 /** 读取 CLI 版本号（失败或超时均不影响主流程，结果按 bin 缓存） */
@@ -65,12 +71,26 @@ function resolveAgentVersion(bin, { timeoutMs = 2000 } = {}) {
   const name = String(bin || '').trim();
   if (!name) return '';
   if (versionCache.has(name)) return versionCache.get(name);
+  const os = require('os');
+  const env = {
+    ...process.env,
+    PATH: [
+      process.env.PATH || '',
+      '/usr/local/bin',
+      '/opt/homebrew/bin',
+      path.join(os.homedir(), '.local/bin'),
+      path.join(os.homedir(), '.npm-global/bin')
+    ]
+      .filter(Boolean)
+      .join(':')
+  };
   let version = '';
   try {
     const out = execFileSync(name, ['--version'], {
       encoding: 'utf8',
       timeout: timeoutMs,
-      stdio: ['ignore', 'pipe', 'ignore']
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env
     });
     const match = String(out || '').match(/\d+\.\d+(?:\.\d+)?(?:[-.\w]+)?/);
     version = match ? match[0] : '';
@@ -137,8 +157,22 @@ function parseQuotaUsage(output) {
     }
   }
 
-  // 2. 剩余额度（如 "remaining credits: 42"）
-  const remaining = text.match(/\bremaining\b[^\d\n]{0,20}(\d[\d,.]*)\s*(credits?|points?|requests?)?/i);
+  // 2. 剩余额度百分比（如 agy usage 的 "Weekly Limit Remaining\t30%"）
+  if (result.quota_total === null) {
+    const remPct = text.match(/(?:weekly|five\s+hour|daily)?\s*limit\s+remaining[^\d\n]{0,16}(\d{1,3}(?:[.,]\d+)?)\s*%/i);
+    if (remPct) {
+      const remainingVal = toNumber(remPct[1]);
+      if (remainingVal !== null && remainingVal <= 100) {
+        result.quota_used = Math.round((100 - remainingVal) * 100) / 100;
+        result.quota_total = 100;
+        result.quota_unit = 'percent';
+        result.usage_source = 'cli-output';
+      }
+    }
+  }
+
+  // 2.1 剩余额度数值（如 "remaining credits: 42"，排除百分比避免误判）
+  const remaining = text.match(/\bremaining\b[^\d\n]{0,20}(\d[\d,.]*)\s*(credits?|points?|requests?)?(?!\s*%)/i);
   if (result.quota_total === null && remaining) {
     const left = toNumber(remaining[1]);
     if (left !== null) {

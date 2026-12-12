@@ -111,34 +111,207 @@ function splitCommandArgs(commandStr) {
   return tokens;
 }
 
+const AGY_MAX_INLINE_PROMPT_BYTES = 180 * 1024;
+
+/** 将旧版 sh -c 'agy ... -p "$(cat)"' 或 antigravity 别名还原为直接执行的 agy token 列表 */
+function unwrapLegacyAgyTokens(tokens) {
+  if (!tokens.length) return tokens;
+  const first = path.basename(tokens[0]).toLowerCase();
+  if (first === 'antigravity') {
+    return ['agy', ...tokens.slice(1)];
+  }
+  if (/^(?:sh|bash|zsh)$/.test(first) && tokens[1] === '-c' && tokens[2]) {
+    const inner = splitCommandArgs(tokens[2]);
+    if (inner.length && /^(?:agy|antigravity)$/i.test(path.basename(inner[0]))) {
+      const normalizedBin = path.basename(inner[0]).toLowerCase() === 'antigravity' ? 'agy' : inner[0];
+      return [normalizedBin, ...inner.slice(1)];
+    }
+  }
+  return tokens;
+}
+
+/**
+ * 解析 Antigravity CLI（agy）的 --output-format json / stream-json 输出：
+ * - 提取纯文本 response（让下游 Markdown + JSON 契约校验无转义干扰）
+ * - 提取精确 usage（input_tokens / output_tokens / total_tokens，estimated: false）
+ */
+function parseAgyStructuredOutput(rawOutput) {
+  const text = String(rawOutput || '').trim();
+  if (!text) return { matched: false };
+
+  let resultObj = null;
+  const streamedDeltas = [];
+  let sawAgyEvent = false;
+
+  // 1. 尝试整体 JSON（--output-format json）
+  if (text.startsWith('{') && text.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && ('response' in parsed || 'conversation_id' in parsed)) {
+        resultObj = parsed;
+        sawAgyEvent = true;
+      }
+    } catch (_err) {
+      /* 可能为多行 NDJSON，继续逐行解析 */
+    }
+  }
+
+  // 2. 逐行解析 NDJSON（--output-format stream-json，兼容混有 stderr/警告行）
+  if (!resultObj) {
+    const lines = text.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) continue;
+      let ev;
+      try {
+        ev = JSON.parse(trimmed);
+      } catch (_err) {
+        continue;
+      }
+      if (!ev || typeof ev !== 'object') continue;
+      if (ev.event === 'init' && ev.conversation_id) {
+        sawAgyEvent = true;
+      } else if (ev.event === 'step_update' && ev.step_update) {
+        sawAgyEvent = true;
+        if (ev.step_update.step_type === 'agent_response' && typeof ev.step_update.text_delta === 'string') {
+          streamedDeltas.push(ev.step_update.text_delta);
+        }
+      } else if (ev.event === 'result' && ev.result && typeof ev.result === 'object') {
+        sawAgyEvent = true;
+        resultObj = ev.result;
+      } else if (!ev.event && ('response' in ev || ('usage' in ev && 'conversation_id' in ev))) {
+        sawAgyEvent = true;
+        resultObj = ev;
+      }
+    }
+  }
+
+  if (!sawAgyEvent) return { matched: false };
+
+  const responseText =
+    resultObj && typeof resultObj.response === 'string' && resultObj.response.length > 0
+      ? resultObj.response
+      : streamedDeltas.join('');
+  const errorText =
+    resultObj && typeof resultObj.error === 'string' && resultObj.error.trim()
+      ? resultObj.error.trim()
+      : '';
+  const status = (resultObj && resultObj.status) || '';
+  const rawUsage = (resultObj && resultObj.usage) || null;
+  let usage = null;
+  if (rawUsage && typeof rawUsage === 'object') {
+    const inTok = Number(rawUsage.input_tokens);
+    const outTok = Number(rawUsage.output_tokens);
+    if (Number.isFinite(inTok) && Number.isFinite(outTok)) {
+      const totalTok = Number.isFinite(Number(rawUsage.total_tokens))
+        ? Number(rawUsage.total_tokens)
+        : inTok + outTok;
+      usage = {
+        input_tokens: Math.max(0, Math.round(inTok)),
+        output_tokens: Math.max(0, Math.round(outTok)),
+        total_tokens: Math.max(0, Math.round(totalTok)),
+        estimated: false
+      };
+    }
+  }
+
+  return {
+    matched: true,
+    conversationId: (resultObj && resultObj.conversation_id) || '',
+    status,
+    responseText: errorText && !responseText ? errorText : responseText,
+    errorText,
+    usage
+  };
+}
+
+/** 将 agy stream-json 单行压缩为可读的实时监控终端日志，避免原样刷屏大段 JSON */
+function formatLiveLogLine(line, isAgy) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed) return '';
+  if (isAgy && trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const ev = JSON.parse(trimmed);
+      if (ev.event === 'init') {
+        const mode = (ev.init && ev.init.permission_mode) || '';
+        return `[agy] 会话初始化完成${mode ? ` (mode=${mode})` : ''}`;
+      }
+      if (ev.event === 'step_update' && ev.step_update) {
+        const su = ev.step_update;
+        if (su.step_type === 'agent_response') {
+          if (su.state === 'DONE') {
+            const sec = su.duration_seconds ? `${Number(su.duration_seconds).toFixed(1)}s` : '';
+            const tok = su.usage && su.usage.total_tokens ? `${su.usage.total_tokens} tok` : '';
+            return `[agy] 步骤 #${su.step_index} 回复完成${sec || tok ? ` (${[sec, tok].filter(Boolean).join(', ')})` : ''}`;
+          }
+          const snippet = String(su.text_delta || '').replace(/\s+/g, ' ').trim();
+          return snippet ? `[agy] ${snippet.slice(0, 200)}` : '';
+        }
+        return `[agy] 步骤 #${su.step_index} ${su.step_type || 'step'} [${su.state || ''}]`;
+      }
+      if (ev.event === 'result' && ev.result) {
+        const r = ev.result;
+        const sec = r.duration_seconds ? `${Number(r.duration_seconds).toFixed(1)}s` : '';
+        const tok = r.usage && r.usage.total_tokens ? `${r.usage.total_tokens} tok` : '';
+        return `[agy] 执行结束：${r.status || 'DONE'}${sec || tok ? ` (${[sec, tok].filter(Boolean).join(', ')})` : ''}`;
+      }
+    } catch (_err) {
+      /* 非 JSON 行按原样返回 */
+    }
+  }
+  return trimmed.slice(0, 400);
+}
+
 /**
  * 解析并规范化 CLI 命令：
- * - 自动剥离旧版 "$(cat {prompt})" / "$(< {prompt})" 壳拼接参数，转为通过 stdin 管道喂入 Prompt
+ * - 自动剥离旧版 "$(cat {prompt})" / "$(< {prompt})" / sh -c 'agy ...' 壳拼接参数
+ * - 对 Antigravity CLI（agy）改用原生直连 spawn，通过 -p <promptText> 传参（无 Shell 注入风险，超大提示词自动降级 --add-dir + 读文件提示）
  * - 如存在 overrideModel，则替换或追加 --model <overrideModel>
  */
-function buildSafeSpawnSpec(rawCommand, { promptFile, overrideModel } = {}) {
-  const tokens = splitCommandArgs(rawCommand);
+function buildSafeSpawnSpec(rawCommand, { promptFile, promptText, overrideModel, extraDirs = [] } = {}) {
+  const tokens = unwrapLegacyAgyTokens(splitCommandArgs(rawCommand));
   if (!tokens.length) throw new Error('未配置可执行的 Agent CLI 命令');
 
   const bin = tokens[0];
+  const baseBin = path.basename(bin).toLowerCase();
+  const isAgy = baseBin === 'agy';
   const args = [];
-  let useStdin = true;
+  let useStdin = !isAgy;
   let detectedModel = '';
+  let hasExplicitAgyPrompt = false;
 
   for (let i = 1; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    // 兼容旧配置中的 "$(cat {prompt})" 或 "$(< {prompt})"：直接剥离，改为 stdin 管道输入
-    if (/^\$\(\s*(?:cat|<)\s+.*\{prompt\}.*\)$/.test(tok.trim())) {
-      useStdin = true;
+    // 兼容旧配置中的 "$(cat {prompt})" / "$(< {prompt})" / "$(cat)"：直接剥离
+    if (/^\$\(\s*(?:cat|<)(?:\s+.*\{prompt\}.*)?\s*\)$/.test(tok.trim())) {
+      if (!isAgy) useStdin = true;
+      continue;
+    }
+    if (isAgy && (tok === '-p' || tok === '--print' || tok === '--prompt')) {
+      const next = tokens[i + 1];
+      // 若后面跟着 "$(cat)" / "{prompt}" / "-" 或已是末尾/下一个 flag，则视为占位符由我们统一注入 prompt
+      if (
+        next === undefined ||
+        next.startsWith('-') ||
+        next === '{prompt}' ||
+        /^\$\(\s*(?:cat|<)/.test(next.trim())
+      ) {
+        if (next !== undefined && !next.startsWith('-')) i += 1;
+        continue;
+      }
+      // 保留用户显式写死的 -p <text>
+      args.push(tok, next);
+      hasExplicitAgyPrompt = true;
+      i += 1;
       continue;
     }
     if (tok === '{prompt}') {
-      // 如果明确以裸 {prompt} 传参，判断前一个 flag 是否是文件参数，否则改走 stdin
+      // 如果明确以裸 {prompt} 传参，判断前一个 flag 是否是文件参数，否则改走 stdin（agy 走 -p）
       const prev = args[args.length - 1] || '';
       if (/^--(file|prompt-file|input|f)$/i.test(prev) && promptFile) {
         args.push(promptFile);
         useStdin = false;
-      } else {
+      } else if (!isAgy) {
         useStdin = true;
       }
       continue;
@@ -173,20 +346,49 @@ function buildSafeSpawnSpec(rawCommand, { promptFile, overrideModel } = {}) {
 
   // 若指定了 overrideModel 且原命令未带 --model，则追加
   if (overrideModel && !detectedModel) {
-    const baseBin = path.basename(bin).toLowerCase();
     if (['claude', 'cursor-agent', 'codex', 'agy'].includes(baseBin)) {
       args.push('--model', String(overrideModel));
     }
   }
 
+  // Antigravity CLI（agy）：直接附加 --add-dir（确保可读取本地截图/附件与提示词目录）与 -p <prompt>
+  if (isAgy) {
+    const dirsToAdd = new Set();
+    for (const d of Array.isArray(extraDirs) ? extraDirs : []) {
+      if (d && fs.existsSync(d)) dirsToAdd.add(path.resolve(d));
+    }
+    const content =
+      promptText !== undefined && promptText !== null
+        ? String(promptText)
+        : promptFile && fs.existsSync(promptFile)
+          ? fs.readFileSync(promptFile, 'utf8')
+          : '';
+    const exceedsArgLimit = Buffer.byteLength(content, 'utf8') > AGY_MAX_INLINE_PROMPT_BYTES;
+    if (exceedsArgLimit && promptFile && fs.existsSync(promptFile)) {
+      dirsToAdd.add(path.dirname(path.resolve(promptFile)));
+    }
+    for (const d of dirsToAdd) {
+      if (!args.includes(d)) {
+        args.push('--add-dir', d);
+      }
+    }
+    if (!hasExplicitAgyPrompt) {
+      const finalPrompt =
+        exceedsArgLimit && promptFile && fs.existsSync(promptFile)
+          ? `请使用文件读取工具完整阅读提示词文件 ${path.resolve(promptFile)}，严格遵守其中的全部硬性约束与输出格式并立即执行，禁止提问或请求确认。`
+          : content;
+      args.push('-p', finalPrompt);
+    }
+    useStdin = false;
+  }
+
   // codex exec 从 stdin 读取 prompt 时若未传 "-"，补充 "-" 指示 stdin
-  const baseBin = path.basename(bin).toLowerCase();
   if (useStdin && baseBin === 'codex' && args[0] === 'exec' && !args.includes('-')) {
     args.push('-');
   }
 
   const effectiveModel = String(overrideModel || detectedModel || baseBin);
-  return { bin, args, useStdin, model: effectiveModel };
+  return { bin, args, useStdin, isAgy, model: effectiveModel };
 }
 
 function buildRuntimeEnv(cfg, { demandId, promptFile, logFile, overrideModel, runId, agent } = {}) {
@@ -243,19 +445,23 @@ function executeAgentCli(cfg, {
   onHeartbeat = null,
   heartbeatIntervalMs = 5 * 60 * 1000
 }) {
-  const spec = buildSafeSpawnSpec(command, { promptFile, overrideModel });
+  const content = promptText !== undefined && promptText !== null
+    ? String(promptText)
+    : promptFile && fs.existsSync(promptFile)
+      ? fs.readFileSync(promptFile, 'utf8')
+      : '';
+  const extraDirs = [];
+  if (cfg && cfg.name && demandId) {
+    const attDir = path.join(getRuntimePaths(cfg.name).attachmentsDir, String(demandId));
+    if (fs.existsSync(attDir)) extraDirs.push(attDir);
+  }
+  const spec = buildSafeSpawnSpec(command, { promptFile, promptText: content, overrideModel, extraDirs });
   const agent = describeAgent(command);
   const logFile = runtimeLogPath(cfg, demandId, logPrefix);
   const logStream = fs.createWriteStream(logFile, { flags: 'w' });
   const startedAt = Date.now();
   let timedOut = false;
   const runEntry = { child: null, cancelled: false };
-
-  const content = promptText !== undefined && promptText !== null
-    ? String(promptText)
-    : promptFile && fs.existsSync(promptFile)
-      ? fs.readFileSync(promptFile, 'utf8')
-      : '';
 
   return new Promise((resolve) => {
     const child = spawn(spec.bin, spec.args, {
@@ -300,7 +506,8 @@ function executeAgentCli(cfg, {
         const parts = text.split(/\r?\n/);
         partialLine = parts.pop() || '';
         for (const line of parts) {
-          if (line.trim()) pendingLines.push(line.slice(0, 400));
+          const formatted = formatLiveLogLine(line, spec.isAgy);
+          if (formatted) pendingLines.push(formatted);
         }
         if (pendingLines.length > 60) pendingLines = pendingLines.slice(-60);
         flushLiveLogs(false);
@@ -340,19 +547,24 @@ function executeAgentCli(cfg, {
       clearTimeout(timer);
       if (logFlushTimer) clearInterval(logFlushTimer);
       if (leaseTimer) clearInterval(leaseTimer);
-      if (partialLine.trim()) pendingLines.push(partialLine.slice(0, 400));
+      if (partialLine.trim()) {
+        const formatted = formatLiveLogLine(partialLine, spec.isAgy);
+        if (formatted) pendingLines.push(formatted);
+      }
       flushLiveLogs(true);
       logStream.end(() => {
-        let output = '';
+        let rawOutput = '';
         try {
-          output = fs.readFileSync(logFile, 'utf8');
+          rawOutput = fs.readFileSync(logFile, 'utf8');
         } catch (_err) {
-          output = '';
+          rawOutput = '';
         }
-        if (extraErr) output = `${output}\n${extraErr}`.trim();
+        if (extraErr) rawOutput = `${rawOutput}\n${extraErr}`.trim();
+        const agyParsed = spec.isAgy ? parseAgyStructuredOutput(rawOutput) : { matched: false };
+        const output = agyParsed.matched && agyParsed.responseText ? agyParsed.responseText : rawOutput;
         const durationMs = Date.now() - startedAt;
-        const usage = extractTokenUsage(output, content);
-        const agentMeta = describeAgentWithUsage(command, output);
+        const usage = (agyParsed.matched && agyParsed.usage) || extractTokenUsage(rawOutput, content);
+        const agentMeta = describeAgentWithUsage(command, rawOutput);
         try {
           if (cfg && cfg.name) {
             recordUsage(cfg.name, {
@@ -452,6 +664,8 @@ function retryDelayMs(attempt, category) {
 module.exports = {
   executeAgentCli,
   buildSafeSpawnSpec,
+  parseAgyStructuredOutput,
+  formatLiveLogLine,
   splitCommandArgs,
   wrapUntrustedDemand,
   killAgentProcesses,

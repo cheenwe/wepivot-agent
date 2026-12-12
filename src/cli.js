@@ -75,11 +75,12 @@ function help() {
 运行：
   wepivot auto [--on|--off] [--command "<cmd>"] [--workspace <dir>] [--detect]
   wepivot auto --id <id>                      对单条需求执行一次自动分析
-  wepivot auto --implementation on|off [--impl-command "<cmd>"] [--impl-workspace <dir>]
-  wepivot auto --on --cli <agy|cursor-agent|claude|codex>   切换自动执行所用的 Agent CLI
+  wepivot auto --implementation on|off [--impl-cli <agy|antigravity|cursor-agent|claude|codex>] [--impl-command "<cmd>"] [--impl-workspace <dir>]
+  wepivot auto --on --cli <agy|antigravity|cursor-agent|claude|codex>   切换自动执行所用的 Agent CLI
                [--impl-timeout <分钟>] [--impl-max-attempts <次数>] [--impl-verify "<cmd1>;;<cmd2>"]
                                              自动实施（真实改代码，默认关闭）
-  wepivot implement --id <id>                 对单条已批准需求立即执行一次实施
+  wepivot implement --id <id> [--cli <agy|antigravity|cursor-agent|claude|codex>] [--model <m>] [--workspace <dir>]
+                                             对单条已批准需求立即执行一次实施（支持直接指定 Antigravity / agy）
   wepivot approve --id <id> [--note "批准意见"] 人工确认批准（需 WEPIVOT_APPROVER_TOKEN）
   wepivot reject --id <id> [--note "修改意见"]  人工提出修改意见并驳回重析（需 WEPIVOT_APPROVER_TOKEN）
   wepivot rules [--refresh] [--json] [--profile <name>]
@@ -99,7 +100,7 @@ function help() {
 
 编辑器 / 服务：
   wepivot mcp [--profile <name>]             MCP stdio 服务（编辑器调用）
-  wepivot install --editor <trae|cursor|workbuddy|qoder|qoder-cn|generic> [--profile <name>] [--project <dir>] [--user]
+  wepivot install --editor <antigravity|trae|cursor|workbuddy|qoder|qoder-cn|generic> [--profile <name>] [--project <dir>] [--user]
   wepivot service install|uninstall|status
 
 未传 --profile 时按以下顺序解析：环境变量 WEPIVOT_PROFILE → 当前目录窗口绑定
@@ -326,12 +327,31 @@ async function cmdRules(flags) {
   console.log(rules.instructions || '（平台未返回规则文本）');
 }
 
+function normalizeCliBin(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'antigravity' || s === 'agy') return 'agy';
+  return s;
+}
+
 function detectAgents() {
   const { execFileSync } = require('child_process');
+  const os = require('os');
+  const env = {
+    ...process.env,
+    PATH: [
+      process.env.PATH || '',
+      '/usr/local/bin',
+      '/opt/homebrew/bin',
+      path.join(os.homedir(), '.local/bin'),
+      path.join(os.homedir(), '.npm-global/bin')
+    ]
+      .filter(Boolean)
+      .join(':')
+  };
   const found = [];
-  for (const bin of ['cursor-agent', 'claude', 'codex', 'agy']) {
+  for (const bin of ['agy', 'cursor-agent', 'claude', 'codex']) {
     try {
-      execFileSync('sh', ['-c', `command -v ${bin}`], { stdio: 'ignore' });
+      execFileSync('sh', ['-c', `command -v ${bin}`], { stdio: 'ignore', env });
       found.push(bin);
     } catch (_err) {
       /* not found */
@@ -340,10 +360,11 @@ function detectAgents() {
   return found;
 }
 
-// 可直连 MCP 的编辑器（Trae / WorkBuddy 没有无头 CLI，靠编辑器内的 Agent 调用 wepivot_* 工具）
+// 可直连 MCP 的编辑器（Antigravity / Trae / WorkBuddy / Qoder 等）
 function detectEditors() {
   const found = [];
   const checks = [
+    { key: 'antigravity', cli: path.join(require('os').homedir(), '.local/bin/agy'), apps: ['Antigravity'] },
     { key: 'trae', cli: '/usr/local/bin/trae', apps: ['Trae CN', 'Trae'] },
     { key: 'qoder', cli: '', apps: ['Qoder', 'Qoder IDE'] },
     { key: 'qoder-cn', cli: '', apps: ['Qoder CN'] },
@@ -366,52 +387,65 @@ function detectEditors() {
   return found;
 }
 
-// 安全 stdin 管道模式推荐命令（已废除不安全的 $(cat {prompt}) Shell 拼接）
-function recommendedCommand(bin) {
+// 安全直连推荐命令（已废除不安全的 $(cat {prompt}) / sh -c 壳拼接）
+function recommendedCommand(rawBin) {
+  const bin = normalizeCliBin(rawBin);
+  if (bin === 'agy') return 'agy --mode plan --output-format stream-json';
   if (bin === 'cursor-agent') {
     return 'cursor-agent -p --mode plan --trust';
   }
   if (bin === 'claude') return 'claude -p';
   if (bin === 'codex') return 'codex exec -';
-  // agy 的 -p 只接受紧跟其后的参数作为 prompt，需用 sh 从 stdin 读取后再传入
-  if (bin === 'agy') return `sh -c 'agy --mode plan -p "$(cat)"'`;
   return '';
 }
 
-// 实施需要写权限：去掉 plan 模式，保留非交互，Prompt 由 stdin 管道传入
-function recommendedImplementCommand(bin) {
+// 实施需要写权限：Antigravity / Cursor / Claude / Codex 均采用原生无壳直连模式
+function recommendedImplementCommand(rawBin) {
+  const bin = normalizeCliBin(rawBin);
+  if (bin === 'agy') return 'agy --mode accept-edits --dangerously-skip-permissions --output-format stream-json';
   if (bin === 'cursor-agent') return 'cursor-agent -p --trust';
   if (bin === 'claude') return 'claude -p --permission-mode acceptEdits';
   if (bin === 'codex') return 'codex exec --full-auto -';
-  if (bin === 'agy')
-    return `sh -c 'agy --mode accept-edits --dangerously-skip-permissions -p "$(cat)"'`;
   return '';
 }
 
 async function cmdImplement(flags) {
   const cfg = requireConfig(loadCfg(flags));
   if (!flags.id) throw new Error('缺少 --id');
-  const impl = cfg.auto_implementation || {};
+  const impl = { ...(cfg.auto_implementation || {}) };
+  if (flags.cli) {
+    const cliCmd = recommendedImplementCommand(flags.cli);
+    if (!cliCmd) {
+      throw new Error(`不支持的 --cli：${flags.cli}（可选 agy / antigravity / cursor-agent / claude / codex）`);
+    }
+    impl.command = cliCmd;
+  }
+  if (flags.command) impl.command = String(flags.command);
+  if (flags.model) impl.model = String(flags.model);
+  if (flags.workspace) impl.workspace = path.resolve(String(flags.workspace));
+  if (!impl.workspace && cfg.workspace) impl.workspace = cfg.workspace;
   if (!impl.command) {
     throw new Error(
-      "未配置实施命令，先执行：wepivot auto --implementation on --impl-command '<命令>' --impl-workspace <项目目录>"
+      "未配置实施命令，可传 --cli agy 直接调用 Antigravity，或先执行：wepivot auto --implementation on --impl-cli agy --impl-workspace <项目目录>"
     );
   }
   if (!impl.workspace) {
-    throw new Error('未配置实施工作目录，先执行：wepivot auto --impl-workspace <项目目录>');
+    throw new Error('未配置实施工作目录，请传 --workspace <项目目录> 或先执行：wepivot auto --impl-workspace <项目目录>');
   }
-  const api = new WepivotApi(cfg);
-  const state = loadState(cfg.name);
+  const runCfg = { ...cfg, auto_implementation: impl };
+  const api = new WepivotApi(runCfg);
+  const state = loadState(runCfg.name);
   const demand = await api.getDemand(flags.id);
   if (!demand) throw new Error(`需求 #${flags.id} 不存在`);
-  const out = await dispatchDemand(api, cfg, state, flags.id, {});
+  const out = await dispatchDemand(api, runCfg, state, flags.id, {});
   const cardFile = out.skipped ? (state.queue[String(flags.id)] || {}).card : out.file;
-  const result = await implementDemand(api, cfg, state, demand, {
+  const result = await implementDemand(api, runCfg, state, demand, {
     cardFile,
     force: true,
+    overrideModel: flags.model ? String(flags.model) : '',
     log: (msg) => console.log(msg)
   });
-  saveState(cfg.name, state);
+  saveState(runCfg.name, state);
   console.log(JSON.stringify(result, null, 2));
 }
 
@@ -502,12 +536,13 @@ async function cmdAuto(flags) {  const cfg = requireConfig(loadCfg(flags));
 
   const implTouched =
     flags.implementation ||
+    flags['impl-cli'] ||
     flags['impl-command'] ||
     flags['impl-workspace'] ||
     flags['impl-model'] ||
     flags['impl-timeout'] ||
-    flags['impl-verify'] ||
     flags['impl-max-attempts'] ||
+    flags['impl-verify'] ||
     flags['base-branch'] ||
     flags['auto-push'] ||
     flags.worktree;
@@ -527,14 +562,20 @@ async function cmdAuto(flags) {  const cfg = requireConfig(loadCfg(flags));
     }
     if (flags.timeout) auto.timeout_minutes = Number(flags.timeout);
     if (flags.cli) {
-      const bin = String(flags.cli);
+      const bin = normalizeCliBin(flags.cli);
       const analysisCmd = recommendedCommand(bin);
-      if (!analysisCmd) throw new Error(`不支持的 --cli：${bin}（可选 agy / cursor-agent / claude / codex）`);
+      if (!analysisCmd) throw new Error(`不支持的 --cli：${flags.cli}（可选 agy / antigravity / cursor-agent / claude / codex）`);
       auto.command = analysisCmd;
       if (impl.enabled || implTouched) {
         const implCmd = recommendedImplementCommand(bin);
         if (implCmd) impl.command = implCmd;
       }
+    }
+    if (flags['impl-cli']) {
+      const bin = normalizeCliBin(flags['impl-cli']);
+      const implCmd = recommendedImplementCommand(bin);
+      if (!implCmd) throw new Error(`不支持的 --impl-cli：${flags['impl-cli']}（可选 agy / antigravity / cursor-agent / claude / codex）`);
+      impl.command = implCmd;
     }
     if (auto.enabled && !auto.command) {
       const fallback = detectAgents()[0];

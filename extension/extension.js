@@ -115,6 +115,7 @@ function resolveProfile() {
 
 function editorKind() {
   const name = (vscode.env.appName || '').toLowerCase();
+  if (name.includes('antigravity')) return 'antigravity';
   if (name.includes('cursor')) return 'cursor';
   if (name.includes('trae')) return 'trae';
   return 'vscode';
@@ -122,6 +123,7 @@ function editorKind() {
 
 function mcpConfigPath(kind) {
   const root = workspaceRoot();
+  if (kind === 'antigravity') return path.join(root, '.antigravity', 'mcp.json');
   if (kind === 'cursor') return path.join(root, '.cursor', 'mcp.json');
   if (kind === 'trae') return path.join(root, '.trae', 'mcp.json');
   return path.join(root, '.vscode', 'mcp.json');
@@ -989,7 +991,7 @@ function renderDetail(profile, demand, card, ctx = {}) {
     }
     ${
       !isDone && String(demand.ai_stage) === 'approved'
-        ? '<button class="primary" data-action="implement">开始实施（AI）</button><button class="danger" data-action="reject">撤回并驳回重析</button>'
+        ? '<button class="primary" data-action="implement">开始实施（AI）</button><button class="secondary" data-action="implementAgy">用 Antigravity 实施</button><button class="danger" data-action="reject">撤回并驳回重析</button>'
         : ''
     }
     ${ctx.boardUrl ? '<button class="secondary" data-action="openPlatform">在平台打开</button>' : ''}
@@ -1109,6 +1111,7 @@ function renderDetail(profile, demand, card, ctx = {}) {
         vscode.postMessage({ type: action, note: noteEl ? noteEl.value : '' });
       }
       else if (action === 'implement') vscode.postMessage({ type: 'implement' });
+      else if (action === 'implementAgy') vscode.postMessage({ type: 'implementAgy' });
     });
   </script>
 </body></html>`;
@@ -1221,12 +1224,14 @@ async function showDetail(arg) {
         await showDetail({ profile, id: demandId });
         return;
       }
-      if (msg.type === 'implement') {
+      if (msg.type === 'implement' || msg.type === 'implementAgy') {
+        const useAgy = msg.type === 'implementAgy';
         const profile = detailState.profile;
         const demandId = detailState.id;
         const statusRes = await runJson(['auto', '--json', '--profile', profile]);
         const impl = (statusRes.data && statusRes.data.implementation) || {};
-        if (!impl.command || !impl.workspace) {
+        const targetWorkspace = impl.workspace || workspaceRoot();
+        if ((!useAgy && !impl.command) || !targetWorkspace) {
           const pick = await vscode.window.showWarningMessage(
             '尚未配置实施命令或项目目录，无法自动实施',
             '查看配置命令',
@@ -1234,13 +1239,13 @@ async function showDetail(arg) {
           );
           if (pick === '查看配置命令') {
             vscode.window.showInformationMessage(
-              "wepivot auto --implementation on --impl-workspace <项目目录> --impl-command '<实施命令>'"
+              "wepivot auto --implementation on --impl-cli agy --impl-workspace <项目目录>"
             );
           }
           return;
         }
         const answer = await vscode.window.showWarningMessage(
-          `确认让本地 Agent 在 ${impl.workspace} 中真实修改代码以实施 #${demandId}「${
+          `确认让${useAgy ? ' Antigravity (agy)' : '本地 Agent'} 在 ${targetWorkspace} 中真实修改代码以实施 #${demandId}「${
             detailState.title || ''
           }」？`,
           { modal: true },
@@ -1250,11 +1255,14 @@ async function showDetail(arg) {
         await vscode.window.withProgress(
           {
             location: vscode.ProgressLocation.Notification,
-            title: `正在实施 #${demandId}（认领 → 改代码 → 测试 → 回传）`,
+            title: `正在用${useAgy ? ' Antigravity ' : ' AI '}实施 #${demandId}（认领 → 改代码 → 测试 → 回传）`,
             cancellable: false
           },
           async () => {
-            const out = await run(['implement', '--id', String(demandId), '--profile', profile]);
+            const implArgs = ['implement', '--id', String(demandId), '--profile', profile];
+            if (useAgy) implArgs.push('--cli', 'agy');
+            if (!impl.workspace && targetWorkspace) implArgs.push('--workspace', targetWorkspace);
+            const out = await run(implArgs);
             let result = null;
             try {
               result = JSON.parse((out.stdout || '').slice((out.stdout || '').indexOf('{')));

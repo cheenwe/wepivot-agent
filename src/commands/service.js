@@ -12,6 +12,11 @@ const BIN = path.resolve(__dirname, '..', '..', 'bin', 'wepivot.js');
 const TEMPLATE_RULES = path.resolve(__dirname, '..', '..', 'templates', 'agent-rules.md');
 
 const EDITOR_PATHS = {
+  antigravity: {
+    user: path.join(os.homedir(), '.gemini', 'antigravity', 'mcp_config.json'),
+    project: path.join('.antigravity', 'mcp.json'),
+    rules: 'AGENTS.md'
+  },
   cursor: {
     user: path.join(os.homedir(), '.cursor', 'mcp.json'),
     project: path.join('.cursor', 'mcp.json'),
@@ -101,7 +106,7 @@ function cmdInstall(flags) {
   }
 
   const paths = EDITOR_PATHS[editor];
-  if (!paths) throw new Error(`未知编辑器：${editor}（支持 trae / cursor / workbuddy / qoder / qoder-cn / generic）`);
+  if (!paths) throw new Error(`未知编辑器：${editor}（支持 antigravity / trae / cursor / workbuddy / qoder / qoder-cn / generic）`);
 
   const mcpFile = scope === 'user' ? paths.user : path.join(projectDir, paths.project);
   mergeMcpConfig(mcpFile, profileName, dryRun);
