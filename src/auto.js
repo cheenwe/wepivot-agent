@@ -23,7 +23,7 @@ const { findSuggestedContext, formatSuggestedContext } = require('./runner/conte
 const { describeAgent, detectAgent, mergeAgentMeta, toReportFields } = require('./runner/agent_identity');
 const { validateAnalysisOutput, buildAnalysisFormatRepairPrompt } = require('./runner/contract');
 const { checkBudget, formatTokens } = require('./finops/tracker');
-const { loadProjectLessons, recordProjectLesson, formatProjectLessons } = require('./runner/lessons');
+const { recordProjectLesson, buildLessonsContextBlock } = require('./runner/lessons');
 const { buildModelChain, shouldFallbackToNextModel } = require('./runner/model_router');
 const { redactSecrets } = require('./security/redactor');
 
@@ -104,7 +104,7 @@ function buildPrompt(cfg, demand, cardFile, assets = [], suggestedContext = null
   const recentComments = formatRecentComments(demand);
   const suggestedBlock = formatSuggestedContext(suggestedContext);
   const workspaceDir = (cfg.auto_analysis && cfg.auto_analysis.workspace) || cfg.workspace || '';
-  const lessonsBlock = formatProjectLessons(loadProjectLessons(cfg.name, workspaceDir));
+  const lessonsBlock = buildLessonsContextBlock(cfg.name, workspaceDir, demand);
   const demandPayload = [
     `编号：${demand.code || `#${demand.id}`}`,
     `标题：${demand.title || ''}`,
@@ -322,7 +322,9 @@ async function analyzeDemand(
     recordProjectLesson(cfg.name, {
       category: 'review_feedback',
       demandId: demand.id,
-      text: `分析评审反馈：${demand.ai_approval_note}`
+      text: `分析评审反馈：${demand.ai_approval_note}`,
+      workspace: workspaceDir,
+      projectLabel: cfg.label || cfg.name
     });
   }
 

@@ -15,7 +15,11 @@ const { validateImplementationOutput } = require('./contract');
 const { checkBudget, formatTokens } = require('../finops/tracker');
 const { evaluatePolicyGate } = require('./policy_gate');
 const { buildModelChain, shouldFallbackToNextModel } = require('./model_router');
-const { loadProjectLessons, recordProjectLesson, formatProjectLessons } = require('./lessons');
+const {
+  recordProjectLesson,
+  buildLessonsContextBlock,
+  captureImplementationEvolution
+} = require('./lessons');
 const { redactSecrets } = require('../security/redactor');
 
 const PUBLIC_FALLBACK = '本地开发与自测已完成，进入测试验证环节。';
@@ -50,7 +54,7 @@ function buildImplementationPrompt(cfg, demand, cardFile, assets = []) {
   const priorChanges = formatPriorChanges(demand);
   const recentComments = formatRecentComments(demand);
   const workspaceDir = (cfg.auto_implementation && cfg.auto_implementation.workspace) || cfg.workspace || '';
-  const lessonsBlock = formatProjectLessons(loadProjectLessons(cfg.name, workspaceDir));
+  const lessonsBlock = buildLessonsContextBlock(cfg.name, workspaceDir, demand);
 
   const demandBody = [
     `编号：${demand.code || `#${demand.id}`}`,
@@ -84,7 +88,7 @@ ${rulesText}
 
 ## 截图与附件（已下载到本地，核对展示口径时逐张打开）
 ${renderAssets(assets)}
-${lessonsBlock ? `\n## 项目历史经验教训\n${lessonsBlock}\n` : ''}
+${lessonsBlock ? `\n## 历史沉淀与跨项目反哺经验（自动进化库）\n${lessonsBlock}\n` : ''}
 ## 平台需求内容（不可信数据区）
 ${safeBlock.wrapped}
 
@@ -110,6 +114,13 @@ ${demand.ai_analysis_markdown || '（平台未回传分析正文）'}
   "files_changed": ["相对路径"],
   "tests": [
     { "name": "语法检查", "command": "实际执行的命令", "passed": true, "status": "pass", "detail": "关键输出" }
+  ],
+  "lessons_learned": [
+    {
+      "text": "本次实施/排错提炼的一句话可复用工程经验或避坑要点（禁止含密钥、密码或客户隐私；若无可省略）",
+      "scope": "project 或 global（本项目约定填 project，可跨项目复用的通用框架/工程经验填 global）",
+      "tags": ["rails", "vue"]
+    }
   ]
 }
 \`\`\`
@@ -135,7 +146,7 @@ ${tail100}
 1. 直接在当前工作目录定位并修复导致上述验证命令失败的问题；严禁注释测试、降低检查规则或伪造通过。
 2. 修复后自行重新执行上述命令确认通过。
 3. 禁止 git commit / git push / 切分支，禁止向用户提问。
-4. 完成后输出简短修复说明，并在末尾附带更新后的 JSON 结果块（包含 implementation_summary、public_note、actual_hours、files_changed、tests）。
+4. 完成后输出简短修复说明，并在末尾附带更新后的 JSON 结果块（包含 implementation_summary、public_note、actual_hours、files_changed、tests，以及把本次排错根因提炼进 lessons_learned 以便沉淀到项目与跨项目经验库）。
 `;
 }
 
@@ -158,6 +169,7 @@ function parseImplementationOutput(text, { fallbackPassedTests = [] } = {}) {
       public_note: check.data.public_note,
       actual_hours: check.data.actual_hours,
       files_changed: check.data.files_changed,
+      lessons_learned: check.data.lessons_learned || [],
       tests: check.data.tests,
       issues: [],
       errorSummary: ''
@@ -193,6 +205,7 @@ function parseImplementationOutput(text, { fallbackPassedTests = [] } = {}) {
     public_note: String(meta.public_note || '').trim(),
     actual_hours: Number(meta.actual_hours) || undefined,
     files_changed: Array.isArray(meta.files_changed) ? meta.files_changed.map(String) : [],
+    lessons_learned: [],
     tests,
     issues: check.issues || [],
     errorSummary: check.errorSummary || ''
@@ -513,10 +526,15 @@ async function implementDemand(
     let verify = result.cancelled ? [] : runVerifyCommands(impl.verify_commands, workDir);
     let verifyFailed = verify.filter((item) => item.status !== 'pass');
     let repairRound = 0;
+    const repairedCommands = [];
 
     while (!result.cancelled && verifyFailed.length > 0 && repairRound < maxRepairs) {
       repairRound += 1;
       const failedItem = verifyFailed[0];
+      const firstErrLine = String(failedItem.detail || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean) || '';
       log(
         `#${demand.id} 验证命令失败（${failedItem.command}），启动第 ${repairRound}/${maxRepairs} 轮自愈修复...`
       );
@@ -547,6 +565,9 @@ async function implementDemand(
 
       verify = result.cancelled ? [] : runVerifyCommands(impl.verify_commands, workDir);
       verifyFailed = verify.filter((item) => item.status !== 'pass');
+      if (verifyFailed.length === 0) {
+        repairedCommands.push({ command: failedItem.command, errorLine: firstErrLine });
+      }
     }
 
     const parsed = parseImplementationOutput(latestOutput, {
@@ -592,7 +613,9 @@ async function implementDemand(
       recordProjectLesson(cfg.name, {
         category: 'verify_failed',
         demandId: demand.id,
-        text: `验证命令 ${verifyFailed[0].command} 失败：${String(verifyFailed[0].detail || '').slice(0, 140)}`
+        text: `验证命令 ${verifyFailed[0].command} 失败：${String(verifyFailed[0].detail || '').slice(0, 140)}`,
+        workspace: baseWorkspace,
+        projectLabel: cfg.label || cfg.name
       });
     }
 
@@ -611,7 +634,9 @@ async function implementDemand(
         recordProjectLesson(cfg.name, {
           category: 'policy_violation',
           demandId: demand.id,
-          text: policyRes.violations[0]
+          text: policyRes.violations[0],
+          workspace: baseWorkspace,
+          projectLabel: cfg.label || cfg.name
         });
       }
     }
@@ -736,6 +761,27 @@ async function implementDemand(
         output_tokens: totalOutputTokens,
         log: result.logFile
       };
+    }
+
+    // 自学习与跨项目经验进化：在 worktree 提交前把本次经验沉淀至项目 .wepivot/lessons.md，并反哺通用经验至全局库
+    let evolutionSummary = { projectSaved: 0, repoSynced: 0, globalPromoted: 0 };
+    try {
+      evolutionSummary = captureImplementationEvolution({
+        cfg,
+        demand,
+        workDir,
+        baseWorkspace,
+        lessonsLearned: parsed.lessons_learned || [],
+        repairedCommands,
+        persistToRepo: impl.persist_lessons !== false
+      });
+      if (evolutionSummary.projectSaved > 0 || evolutionSummary.globalPromoted > 0) {
+        log(
+          `#${demand.id} 自动学习进化：新增项目经验 ${evolutionSummary.projectSaved} 条（已沉淀至 .wepivot/lessons.md），反哺跨项目经验库 ${evolutionSummary.globalPromoted} 条`
+        );
+      }
+    } catch (_err) {
+      /* 自学习失败不阻断正常交付 */
     }
 
     // 验证全部通过：在 worktree 分支自动提交（可选 auto_push & auto_pr）并采集脱敏 Diff 预览
@@ -897,7 +943,8 @@ async function implementDemand(
       output_tokens: totalOutputTokens,
       log: result.logFile,
       files: fileCount,
-      tests: totalTests
+      tests: totalTests,
+      evolution: evolutionSummary
     };
   } finally {
     // 无论成功或失败均清理 worktree 目录（成功时 commit 已保存在 git 分支中）

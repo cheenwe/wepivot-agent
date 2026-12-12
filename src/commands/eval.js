@@ -2,7 +2,17 @@
 'use strict';
 
 const { runEvalSuite } = require('../eval/harness');
-const { loadProjectLessons, recordProjectLesson, runtimeLessonsPath } = require('../runner/lessons');
+const {
+  loadProjectLessons,
+  loadCrossProjectLessons,
+  loadGlobalLessonsStore,
+  recordProjectLesson,
+  syncRepoLessons,
+  detectWorkspaceTags,
+  runtimeLessonsPath,
+  repoLessonsPath,
+  globalLessonsMdPath
+} = require('../runner/lessons');
 const { formatTokens, formatDurationMs } = require('../finops/tracker');
 
 async function cmdEval(flags, loadCfg) {
@@ -48,30 +58,108 @@ async function cmdEval(flags, loadCfg) {
 
 function cmdLessons(positional, flags, loadCfg) {
   const cfg = loadCfg(flags);
-  const action = positional[1] || 'list';
-  if (action === 'add') {
-    const text = flags.text || positional.slice(2).join(' ');
-    if (!text) throw new Error('缺少经验内容（--text "..."）');
-    const added = recordProjectLesson(cfg.name, {
-      category: flags.category || 'manual',
-      demandId: flags.id || null,
-      text
-    });
-    console.log(added ? `已沉淀经验至 ${runtimeLessonsPath(cfg.name)}` : '该经验已存在或内容过短，未重复写入');
+  const action = flags.global ? 'global' : positional[1] || 'list';
+
+  if (action === 'global') {
+    const store = loadGlobalLessonsStore();
+    const list = store.lessons || [];
+    if (flags.json) {
+      console.log(JSON.stringify({ file: globalLessonsMdPath(), count: list.length, lessons: list }, null, 2));
+      return;
+    }
+    if (!list.length) {
+      console.log(`跨项目全局经验库暂无记录（${globalLessonsMdPath()}）`);
+      return;
+    }
+    console.log(`跨项目全局经验库（共 ${list.length} 条 · ${globalLessonsMdPath()}）：`);
+    for (const item of list) {
+      const src = (item.source_projects || []).join('/') || item.source_profile || 'global';
+      const tags = (item.tags || []).join(', ');
+      console.log(
+        `  - [${item.category}${item.occurrences > 1 ? ` ×${item.occurrences}` : ''} · ${src}] ${item.text}${
+          tags ? ` (${tags})` : ''
+        }`
+      );
+    }
     return;
   }
 
-  const list = loadProjectLessons(cfg.name, cfg.workspace, { limit: Number(flags.limit) || 20 });
+  if (action === 'sync') {
+    if (!cfg.workspace) throw new Error('当前连接未配置 workspace，无法同步到项目仓库 .wepivot/lessons.md');
+    const added = syncRepoLessons(cfg.name, cfg.workspace);
+    console.log(`已同步 ${added} 条项目经验至 ${repoLessonsPath(cfg.workspace)}`);
+    return;
+  }
+
+  if (action === 'add') {
+    const text = flags.text || positional.slice(2).join(' ');
+    if (!text) throw new Error('缺少经验内容（--text "..."）');
+    const tags = flags.tags
+      ? String(flags.tags)
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean)
+      : [];
+    const added = recordProjectLesson(cfg.name, {
+      category: flags.category || 'manual',
+      demandId: flags.id || null,
+      text,
+      scope: flags.global || flags.scope === 'global' ? 'global' : flags.scope === 'project' ? 'project' : '',
+      tags,
+      workspace: cfg.workspace || '',
+      projectLabel: cfg.label || cfg.name,
+      persistToRepo: true,
+      promoteToGlobal: true
+    });
+    console.log(
+      added
+        ? `已沉淀经验至 ${runtimeLessonsPath(cfg.name)}${
+            cfg.workspace ? ` 及 ${repoLessonsPath(cfg.workspace)}` : ''
+          }`
+        : '该经验已存在（已强化权重），未重复写入'
+    );
+    return;
+  }
+
+  const limit = Number(flags.limit) || 20;
+  const projectList = loadProjectLessons(cfg.name, cfg.workspace, { limit });
+  const crossList = loadCrossProjectLessons(cfg.name, cfg.workspace, null, {
+    limit: 10,
+    existingProjectLessons: projectList
+  });
+  const wsTags = detectWorkspaceTags(cfg.workspace);
+
   if (flags.json) {
-    console.log(JSON.stringify({ profile: cfg.name, file: runtimeLessonsPath(cfg.name), lessons: list }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          profile: cfg.name,
+          workspace_tags: wsTags,
+          runtime_file: runtimeLessonsPath(cfg.name),
+          repo_file: repoLessonsPath(cfg.workspace),
+          global_file: globalLessonsMdPath(),
+          project_lessons: projectList,
+          cross_project_lessons: crossList
+        },
+        null,
+        2
+      )
+    );
     return;
   }
-  if (!list.length) {
-    console.log(`连接「${cfg.name}」暂无项目经验记录（${runtimeLessonsPath(cfg.name)}）`);
-    return;
+
+  console.log(
+    `连接「${cfg.name}」项目经验（共 ${projectList.length} 条${wsTags.length ? ` · 识别技术栈: ${wsTags.join(', ')}` : ''}）：`
+  );
+  if (!projectList.length) {
+    console.log(`  （暂无项目经验，文件位置：${repoLessonsPath(cfg.workspace) || runtimeLessonsPath(cfg.name)}）`);
+  } else {
+    for (const item of projectList) console.log(`  - ${item}`);
   }
-  console.log(`连接「${cfg.name}」项目经验（共 ${list.length} 条）：`);
-  for (const item of list) console.log(`  - ${item}`);
+  if (crossList.length) {
+    console.log(`\n可反哺本项目的跨项目经验（共 ${crossList.length} 条 · ${globalLessonsMdPath()}）：`);
+    for (const item of crossList) console.log(`  - ${item}`);
+  }
 }
 
 module.exports = { cmdEval, cmdLessons };

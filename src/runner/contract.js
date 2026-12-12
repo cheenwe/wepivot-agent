@@ -26,12 +26,20 @@ const TestResultSchema = z.object({
   detail: z.string().optional()
 });
 
+const LessonItemSchema = z.object({
+  text: z.string().trim().min(5),
+  scope: z.enum(['project', 'global']).optional(),
+  category: z.string().trim().optional(),
+  tags: z.array(z.string().trim()).optional()
+});
+
 const ImplementationSchema = z.object({
   tests: z.array(TestResultSchema).min(1, 'tests 至少包含 1 条通过的验证记录'),
   public_note: z.string().trim().min(1, 'public_note 不能为空'),
   implementation_summary: z.string().trim().optional(),
   actual_hours: z.number().positive().max(500).optional(),
-  files_changed: z.array(z.string()).optional()
+  files_changed: z.array(z.string()).optional(),
+  lessons_learned: z.array(LessonItemSchema).optional()
 });
 
 /** 提取输出中最后一个 ```json 代码块，并剥离生成纯 Markdown 正文 */
@@ -219,13 +227,31 @@ function validateImplementationOutput(text, { fallbackPassedTests = [] } = {}) {
       ? Number(src.actual_hours)
       : undefined;
 
+  // 容错归一化可选的 lessons_learned（自学习经验提炼），绝不因格式轻微偏差阻断主契约
+  const rawLessons = Array.isArray(src.lessons_learned) ? src.lessons_learned : [];
+  const normalizedLessons = [];
+  for (const item of rawLessons.slice(0, 8)) {
+    if (typeof item === 'string' && item.trim().length >= 5) {
+      normalizedLessons.push({ text: item.trim() });
+    } else if (item && typeof item === 'object' && typeof item.text === 'string' && item.text.trim().length >= 5) {
+      const scopeRaw = String(item.scope || '').trim().toLowerCase();
+      normalizedLessons.push({
+        text: item.text.trim(),
+        scope: scopeRaw === 'global' || scopeRaw === 'project' ? scopeRaw : undefined,
+        category: typeof item.category === 'string' && item.category.trim() ? item.category.trim() : undefined,
+        tags: Array.isArray(item.tags) ? item.tags.map((t) => String(t || '').trim()).filter(Boolean) : undefined
+      });
+    }
+  }
+
   const normalized = {
     tests: effectiveTests,
     public_note: src.public_note !== undefined ? String(src.public_note) : '',
     implementation_summary:
       src.implementation_summary !== undefined ? String(src.implementation_summary).trim() : '',
     actual_hours: Number.isFinite(actualHoursNum) && actualHoursNum > 0 ? actualHoursNum : undefined,
-    files_changed: Array.isArray(src.files_changed) ? src.files_changed.map(String) : []
+    files_changed: Array.isArray(src.files_changed) ? src.files_changed.map(String) : [],
+    lessons_learned: normalizedLessons.length ? normalizedLessons : undefined
   };
 
   const res = ImplementationSchema.safeParse(normalized);
@@ -251,6 +277,7 @@ function validateImplementationOutput(text, { fallbackPassedTests = [] } = {}) {
       public_note: res.data.public_note,
       actual_hours: res.data.actual_hours,
       files_changed: res.data.files_changed || [],
+      lessons_learned: res.data.lessons_learned || [],
       tests: res.data.tests.map((item) => ({
         name: item.name,
         command: item.command || '',

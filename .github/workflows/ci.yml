@@ -18,8 +18,10 @@ jobs:
       - name: Syntax check all JS modules
         run: |
           find src bin extension -name '*.js' -exec node --check {} +
-      - name: Run core & delta & P1-P3 verification suites
+      - name: Run core, delta, P1-P3, Antigravity & self-learning verification suites
         run: |
           node test/verify_plan.js
           node test/verify_delta_plan.js
           node test/verify_p1_p3.js
+          node test/verify_antigravity.js
+          node test/verify_learning.js
