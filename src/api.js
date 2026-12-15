@@ -110,8 +110,11 @@ class WepivotApi {
   }
 
   // ---- 需求 ----
-  async listDemands(stage) {
-    const data = await this.request('GET', '/demands', { query: { stage } });
+  async listDemands(stageOrQuery) {
+    const query = typeof stageOrQuery === 'object' && stageOrQuery !== null
+      ? stageOrQuery
+      : { stage: stageOrQuery };
+    const data = await this.request('GET', '/demands', { query });
     return normalizeList(data);
   }
 
@@ -210,6 +213,92 @@ class WepivotApi {
 
   patchDocument(docId, payload) {
     return this.request('PATCH', `/documents/${docId}`, { body: payload, timeout: 120000 });
+  }
+
+  // ---- DevFlow 9 阶段流水线 / 多 Agent 协同 / GitLab CI / Trace ----
+  claimStage(id, payload = {}) {
+    return this.claim(`/demands/${id}/claim_stage`, id, payload, payload.stage || '流水线阶段');
+  }
+
+  submitSpec(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/submit_spec`, { body: payload, timeout: 120000 });
+  }
+
+  submitFeasibility(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/submit_feasibility`, { body: payload });
+  }
+
+  submitRepoMatch(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/submit_repo_match`, { body: payload });
+  }
+
+  submitPlan(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/submit_plan`, { body: payload, timeout: 120000 });
+  }
+
+  answerQuestions(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/answer_questions`, { body: payload });
+  }
+
+  submitCoding(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/submit_coding`, { body: payload, timeout: 120000 });
+  }
+
+  submitReview(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/submit_review`, { body: payload, timeout: 120000 });
+  }
+
+  submitMr(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/submit_mr`, { body: payload, timeout: 60000 });
+  }
+
+  reportCi(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/report_ci`, { body: payload });
+  }
+
+  submitOncall(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/submit_oncall`, { body: payload, timeout: 60000 });
+  }
+
+  mentionAgent(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/mention`, { body: payload });
+  }
+
+  spawnSubtasks(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/spawn_subtasks`, { body: payload });
+  }
+
+  getDemandTrace(id) {
+    return this.request('GET', `/demands/${id}/trace`);
+  }
+
+  reapStaleLocks(payload = {}) {
+    return this.request('POST', '/reap_stale_locks', { body: payload });
+  }
+
+  getMetrics(query = {}) {
+    return this.request('GET', '/metrics', { query });
+  }
+
+  // ---- 组织知识运行时（查询 / 强注入 / 蒸馏 / 反馈降权 / 复核晋级）----
+  listKnowledge(query = {}) {
+    return this.request('GET', '/knowledge', { query });
+  }
+
+  injectKnowledge(query = {}) {
+    return this.request('GET', '/knowledge/inject', { query });
+  }
+
+  distillKnowledge(payload = {}) {
+    return this.request('POST', '/knowledge/distill', { body: payload, timeout: 120000 });
+  }
+
+  feedbackKnowledge(id, payload = {}) {
+    return this.request('POST', `/knowledge/${id}/feedback`, { body: payload });
+  }
+
+  reviewKnowledge(id, payload = {}) {
+    return this.request('POST', `/knowledge/${id}/review`, { body: payload });
   }
 
   // ---- 附件 ----

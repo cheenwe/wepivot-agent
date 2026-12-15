@@ -461,7 +461,7 @@ function executeAgentCli(cfg, {
   const logStream = fs.createWriteStream(logFile, { flags: 'w' });
   const startedAt = Date.now();
   let timedOut = false;
-  const runEntry = { child: null, cancelled: false };
+  const runEntry = { child: null, cancelled: false, leaseLost: false, leaseLostReason: '' };
 
   return new Promise((resolve) => {
     const child = spawn(spec.bin, spec.args, {
@@ -485,8 +485,19 @@ function executeAgentCli(cfg, {
     let pendingLines = [];
     let partialLine = '';
     let lastFlushAt = 0;
+    const startedAtMs = Date.now();
+    let lastOutputAtMs = startedAtMs;
+    let lastHeartbeatLogAtMs = startedAtMs;
+    let totalBytesReceived = 0;
+
     const flushLiveLogs = (force = false) => {
-      if (typeof onLogChunk !== 'function' || !pendingLines.length) return;
+      if (typeof onLogChunk !== 'function') return;
+      if (force && partialLine.trim()) {
+        const formatted = formatLiveLogLine(partialLine, spec.isAgy);
+        if (formatted) pendingLines.push(formatted);
+        partialLine = '';
+      }
+      if (!pendingLines.length) return;
       const now = Date.now();
       if (!force && now - lastFlushAt < 3000) return;
       lastFlushAt = now;
@@ -501,6 +512,8 @@ function executeAgentCli(cfg, {
 
     const handleStreamData = (chunk) => {
       logStream.write(chunk);
+      lastOutputAtMs = Date.now();
+      totalBytesReceived += chunk.length;
       if (typeof onLogChunk === 'function') {
         const text = partialLine + chunk.toString('utf8');
         const parts = text.split(/\r?\n/);
@@ -518,14 +531,37 @@ function executeAgentCli(cfg, {
     if (child.stderr) child.stderr.on('data', handleStreamData);
 
     const logFlushTimer =
-      typeof onLogChunk === 'function' ? setInterval(() => flushLiveLogs(true), 3500) : null;
+      typeof onLogChunk === 'function'
+        ? setInterval(() => {
+            flushLiveLogs(true);
+            const now = Date.now();
+            if (now - lastOutputAtMs >= 15000 && now - lastHeartbeatLogAtMs >= 15000) {
+              lastHeartbeatLogAtMs = now;
+              const elapsedSec = Math.round((now - startedAtMs) / 1000);
+              const line = `[${elapsedSec}s] 进程运行中（PID ${child.pid || '-'}），已接收 ${totalBytesReceived}B，等待 CLI 输出…`;
+              try {
+                Promise.resolve(onLogChunk([line])).catch(() => {});
+              } catch (_err) {
+                /* ignore */
+              }
+            }
+          }, 3500)
+        : null;
+    const abortRun = (reason = 'lease_lost') => {
+      if (runEntry.leaseLost || runEntry.cancelled) return;
+      runEntry.leaseLost = true;
+      runEntry.leaseLostReason = String(reason || 'lease_lost');
+      terminate(child);
+    };
     const leaseTimer =
       typeof onHeartbeat === 'function' && heartbeatIntervalMs > 0
         ? setInterval(() => {
             try {
-              Promise.resolve(onHeartbeat()).catch(() => {});
-            } catch (_err) {
-              /* ignore */
+              Promise.resolve(onHeartbeat({ abort: abortRun })).catch((err) => {
+                if (err && err.abortRun) abortRun(err.message || 'lease_lost');
+              });
+            } catch (err) {
+              if (err && err.abortRun) abortRun(err.message || 'lease_lost');
             }
           }, heartbeatIntervalMs)
         : null;
@@ -593,6 +629,8 @@ function executeAgentCli(cfg, {
           code,
           timedOut,
           cancelled: runEntry.cancelled,
+          leaseLost: runEntry.leaseLost,
+          leaseLostReason: runEntry.leaseLostReason,
           output,
           logFile,
           model: spec.model,
@@ -618,9 +656,24 @@ function extractErrorSnippet(output, maxLines = 30, maxBytes = 2048) {
   return buf.subarray(buf.length - maxBytes).toString('utf8');
 }
 
+const REFUSAL_PATTERNS = /请确认|需要您|无法执行|无法完成|被拒绝|暂无法|无法调用|本回合禁止/;
+const REFUSAL_OPENER = /^(?:抱歉|对不起|很抱歉|无法|暂无法|请确认|需要您|I cannot|I'm sorry|Sorry)/i;
+
+/** 精确判断是否为 Agent 拒答/反问，避免把正文里描述权限被拒绝或按钮无法执行的正常分析误杀 */
+function isRefusalOutput(text, { hasStructuredSections = false } = {}) {
+  const raw = String(text || '').trim();
+  if (!raw) return true;
+  const head = raw.slice(0, 240).trim();
+  if (REFUSAL_OPENER.test(head) && REFUSAL_PATTERNS.test(head)) return true;
+  const structured = hasStructuredSections || /###\s+\S+/.test(raw) || /```json[\s\S]*?```/i.test(raw);
+  if (structured && raw.length >= 260) return false;
+  return REFUSAL_PATTERNS.test(raw.slice(0, 500));
+}
+
 /** 标准化失败分类 */
-function classifyFailure({ timedOut = false, cancelled = false, code = 0, output = '', reason = '' } = {}) {
+function classifyFailure({ timedOut = false, cancelled = false, leaseLost = false, code = 0, output = '', reason = '' } = {}) {
   if (cancelled) return 'CANCELLED';
+  if (leaseLost) return 'LEASE_LOST';
   if (timedOut) return 'CLI_TIMEOUT';
   const r = String(reason || '').toLowerCase();
   const out = String(output || '');
@@ -628,15 +681,23 @@ function classifyFailure({ timedOut = false, cancelled = false, code = 0, output
   if (r.includes('budget_exceeded') || r.includes('预算熔断')) return 'BUDGET_EXCEEDED';
   if (r.includes('verify')) return 'VERIFY_FAILED';
   if (r.includes('no_code_change') || r.includes('未检测到代码改动')) return 'NO_CODE_CHANGE';
-  // Agent 明确拒绝执行属于任务本身不可自动处理，重试无意义
-  if (/请确认|需要您|无法执行|无法完成|被拒绝|暂无法|无法调用/.test(out)) return 'CONTRACT_INVALID';
+  // 鉴权/密钥失效属于不可重试的确定性配置错误，必须快速熔断告警，避免空转 24 次
   if (
-    /(429|rate limit|usage limit|weekly usage|quota|insufficient_quota|unauthorized|invalid_api_key|api error|overloaded|502|503|504|ECONNREFUSED|ETIMEDOUT|fetch failed)/i.test(
+    /(unauthorized|invalid_api_key|invalid api key|authentication_error|api key not valid|401\s+unauthorized|403\s+forbidden|expired.*(?:token|key))/i.test(
+      out
+    )
+  ) {
+    return 'AUTH_ERROR';
+  }
+  if (
+    /(429|rate limit|usage limit|weekly usage|quota|insufficient_quota|api error|overloaded|502|503|504|ECONNREFUSED|ETIMEDOUT|fetch failed)/i.test(
       out
     )
   ) {
     return 'MODEL_API_ERROR';
   }
+  // 仅在缺少结构化分析或开头直接拒答时判定为拒答，不误杀正常 Bug 描述
+  if (isRefusalOutput(out)) return 'CONTRACT_INVALID';
   if (r.includes('non_compliant') || r.includes('contract') || r.includes('json') || r.includes('过短')) {
     return 'CONTRACT_INVALID';
   }
@@ -645,20 +706,28 @@ function classifyFailure({ timedOut = false, cancelled = false, code = 0, output
 }
 
 // 可自动重试的瞬态失败：额度耗尽 / 限流 / 网络 / 超时 / CLI 启动失败。
-// 这类错误不代表任务本身有问题，换账号、恢复额度或网络恢复后应自动继续。
+// AUTH_ERROR、BUDGET_EXCEEDED、POLICY_VIOLATION、LEASE_LOST 等均不在此列。
 const RETRYABLE_FAILURES = new Set(['MODEL_API_ERROR', 'CLI_TIMEOUT']);
 
 // 重试退避：前几次快速探测，之后最长每小时一次，避免额度长时间未恢复时刷日志。
 const RETRY_BACKOFF_MINUTES = [2, 5, 10, 20, 30, 60];
+// 非瞬态失败单任务退避冷却（分钟），防止 1 分钟后立刻重复认领空转
+const NON_RETRYABLE_COOLDOWN_MINUTES = [5, 15, 30];
 
 function isRetryableFailure(category) {
   return RETRYABLE_FAILURES.has(String(category || ''));
 }
 
 function retryDelayMs(attempt, category) {
-  if (!isRetryableFailure(category)) return 0;
-  const idx = Math.min(Math.max(Number(attempt) || 1, 1), RETRY_BACKOFF_MINUTES.length) - 1;
-  return RETRY_BACKOFF_MINUTES[idx] * 60 * 1000;
+  if (isRetryableFailure(category)) {
+    const idx = Math.min(Math.max(Number(attempt) || 1, 1), RETRY_BACKOFF_MINUTES.length) - 1;
+    return RETRY_BACKOFF_MINUTES[idx] * 60 * 1000;
+  }
+  if (['AUTH_ERROR', 'BUDGET_EXCEEDED', 'CANCELLED', 'POLICY_VIOLATION'].includes(String(category || ''))) {
+    return 0;
+  }
+  const idx = Math.min(Math.max(Number(attempt) || 1, 1), NON_RETRYABLE_COOLDOWN_MINUTES.length) - 1;
+  return NON_RETRYABLE_COOLDOWN_MINUTES[idx] * 60 * 1000;
 }
 
 module.exports = {
@@ -673,8 +742,10 @@ module.exports = {
   runtimeLogPath,
   runtimePromptPath,
   extractErrorSnippet,
+  isRefusalOutput,
   classifyFailure,
   isRetryableFailure,
   retryDelayMs,
-  RETRY_BACKOFF_MINUTES
+  RETRY_BACKOFF_MINUTES,
+  NON_RETRYABLE_COOLDOWN_MINUTES
 };

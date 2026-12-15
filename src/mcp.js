@@ -208,6 +208,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'upsert', 'patch'] },
+        space: { type: 'string', enum: ['doc', 'wiki'], description: '文档空间：doc（需求/研发文档）或 wiki（团队Wiki）' },
         document_id: { type: ['integer', 'string'] },
         demand_id: { type: ['integer', 'string'] },
         folder_name: { type: 'string' },
@@ -245,6 +246,99 @@ const TOOLS = [
         out_dir: { type: 'string' }
       },
       required: ['id', 'attachment_id']
+    }
+  },
+  {
+    name: 'wepivot_claim_stage',
+    description: 'DevFlow 9 阶段角色化原子认领并自动拉取平台前置强注入知识（409=被占/防自审，429=预算或熔断）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: ['integer', 'string'] },
+        stage: { type: 'string', description: 'spec_review / feasibility / repo_match / plan / coding / review / merge_deploy / distill' },
+        agent_role: { type: 'string' },
+        lock_minutes: { type: 'number' }
+      },
+      required: ['id', 'stage']
+    }
+  },
+  {
+    name: 'wepivot_submit_stage',
+    description: 'DevFlow 9 阶段统一提交入口：spec / feasibility / repo_match / plan / answer_questions / coding / review / mr / report_ci / oncall',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: ['integer', 'string'] },
+        stage: {
+          type: 'string',
+          enum: ['spec', 'feasibility', 'repo_match', 'plan', 'answer_questions', 'coding', 'review', 'mr', 'report_ci', 'oncall']
+        },
+        payload: { type: 'object', description: '对应阶段的提交体参数' }
+      },
+      required: ['id', 'stage', 'payload']
+    }
+  },
+  {
+    name: 'wepivot_mention_agent',
+    description: '同议题内 @ 唤醒指定角色 Agent 会诊、接力或请求独立代码审查（零转述共享现场）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: ['integer', 'string'] },
+        target_role: { type: 'string', description: '如 reviewer / backend_coder / qa_tester / distiller' },
+        message: { type: 'string' },
+        mention_type: { type: 'string', enum: ['consult', 'handoff', 'request_review', 'reply'] },
+        target_agent_token_id: { type: 'integer' }
+      },
+      required: ['id', 'target_role', 'message']
+    }
+  },
+  {
+    name: 'wepivot_spawn_subtasks',
+    description: '同议题拆出 1~10 条并行角色子任务（Fan-out），共享父需求上下文与 trace_id，全部完成后自动汇聚唤醒父需求',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: ['integer', 'string'] },
+        subtasks: { type: 'array', items: { type: 'object' } }
+      },
+      required: ['id', 'subtasks']
+    }
+  },
+  {
+    name: 'wepivot_get_trace',
+    description: '查询需求端到端因果链路 Trace（关联子任务、AgentRun、知识资产与 AI 事件）',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: ['integer', 'string'] } },
+      required: ['id']
+    }
+  },
+  {
+    name: 'wepivot_knowledge',
+    description: '组织知识运行时：list 检索 / inject 阶段强注入 / distill 知识蒸馏沉淀文档 / feedback 过期降权反馈 / review 人工复核晋级',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'inject', 'distill', 'feedback', 'review'] },
+        id: { type: ['integer', 'string'], description: '知识资产 ID（feedback/review 时必填）' },
+        demand_id: { type: ['integer', 'string'] },
+        stage: { type: 'string' },
+        repo_name: { type: 'string' },
+        payload: { type: 'object' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'wepivot_metrics',
+    description: '获取组织级交付效能、质量信号、知识飞轮与进化因果归因指标',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_uuid: { type: 'string' },
+        days: { type: 'integer' }
+      }
     }
   }
 ];
@@ -539,7 +633,7 @@ function createHandlers(cfg, api) {
     },
 
     wepivot_documents: async (args) => {
-      if (args.action === 'list') return api.listDocuments({ demand_id: args.demand_id });
+      if (args.action === 'list') return api.listDocuments({ demand_id: args.demand_id, space: args.space });
       if (args.action === 'patch') {
         return api.patchDocument(args.document_id, {
           note: args.note,
@@ -548,6 +642,7 @@ function createHandlers(cfg, api) {
         });
       }
       return api.createDocument({
+        space: args.space || 'doc',
         demand_id: args.demand_id,
         folder_name: args.folder_name || '需求分析文档',
         title: args.title,
@@ -570,7 +665,74 @@ function createHandlers(cfg, api) {
       const { buffer } = await api.downloadAttachment(args.id, args.attachment_id);
       fs.writeFileSync(file, buffer);
       return { ok: true, file, size: buffer.length };
-    }
+    },
+
+    wepivot_claim_stage: async (args) => {
+      const res = await api.claimStage(args.id, {
+        stage: args.stage,
+        agent_role: args.agent_role || args.stage,
+        agent_name: agentDisplayName(),
+        lock_minutes: args.lock_minutes
+      });
+      await startRun(args.id, args.stage, args.model);
+      return res;
+    },
+
+    wepivot_submit_stage: async (args) => {
+      const body = args.payload || {};
+      const map = {
+        spec: () => api.submitSpec(args.id, body),
+        feasibility: () => api.submitFeasibility(args.id, body),
+        repo_match: () => api.submitRepoMatch(args.id, body),
+        plan: () => api.submitPlan(args.id, body),
+        answer_questions: () => api.answerQuestions(args.id, body),
+        coding: () => api.submitCoding(args.id, body),
+        review: () => api.submitReview(args.id, body),
+        mr: () => api.submitMr(args.id, body),
+        report_ci: () => api.reportCi(args.id, body),
+        oncall: () => api.submitOncall(args.id, body)
+      };
+      const fn = map[args.stage];
+      if (!fn) throw new Error(`不支持的阶段：${args.stage}`);
+      const res = await fn();
+      await finishRun(args.id, 'succeeded', { stage: args.stage });
+      return res;
+    },
+
+    wepivot_mention_agent: async (args) =>
+      api.mentionAgent(args.id, {
+        target_role: args.target_role,
+        message: args.message,
+        mention_type: args.mention_type || 'consult',
+        target_agent_token_id: args.target_agent_token_id
+      }),
+
+    wepivot_spawn_subtasks: async (args) =>
+      api.spawnSubtasks(args.id, { subtasks: asArray(args.subtasks) }),
+
+    wepivot_get_trace: async (args) => api.getDemandTrace(args.id),
+
+    wepivot_knowledge: async (args) => {
+      const p = args.payload || {};
+      if (args.action === 'list') return api.listKnowledge({ ...p, repo_name: args.repo_name || p.repo_name });
+      if (args.action === 'inject') {
+        return api.injectKnowledge({
+          demand_id: args.demand_id || p.demand_id,
+          stage: args.stage || p.stage,
+          repo_name: args.repo_name || p.repo_name,
+          limit: p.limit
+        });
+      }
+      if (args.action === 'distill') {
+        return api.distillKnowledge({ ...p, demand_id: args.demand_id || p.demand_id });
+      }
+      if (args.action === 'feedback') return api.feedbackKnowledge(args.id, { ...p, demand_id: args.demand_id || p.demand_id });
+      if (args.action === 'review') return api.reviewKnowledge(args.id, p);
+      throw new Error(`不支持的知识操作：${args.action}`);
+    },
+
+    wepivot_metrics: async (args = {}) =>
+      api.getMetrics({ project_uuid: args.project_uuid || cfg.project_uuid, days: args.days })
   };
 }
 
@@ -686,13 +848,19 @@ function startMcp(cfg) {
       fail(-32601, `不支持的方法：${method}`);
     } catch (err) {
       const status = err.status ? `（HTTP ${err.status}）` : '';
-      if (status === '（HTTP 409）') {
+      if (err.status === 409 || err.status === 429) {
         reply({
           content: [
             {
               type: 'text',
               text: JSON.stringify(
-                { ok: false, conflict: true, msg: err.message },
+                {
+                  ok: false,
+                  status: err.status,
+                  conflict: err.status === 409,
+                  budget_or_circuit_breaker: err.status === 429,
+                  msg: err.message
+                },
                 null,
                 2
               )
@@ -707,4 +875,4 @@ function startMcp(cfg) {
   });
 }
 
-module.exports = { startMcp, TOOLS };
+module.exports = { startMcp, createHandlers, TOOLS };

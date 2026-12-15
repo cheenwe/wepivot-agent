@@ -5,8 +5,8 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { loadCachedRules } = require('../rules');
-const { formatPriorChanges, formatRecentComments } = require('../tasks');
-const { runAgent, promptPath, downloadDemandAssets, renderAssets } = require('../auto');
+const { formatPriorChanges, formatRecentComments, formatCorrections } = require('../tasks');
+const { runAgent, promptPath, downloadDemandAssets, renderAssets, fetchKnowledgeWorkingSet } = require('../auto');
 const { getNodeId, generateRunId } = require('../daemon/scheduler');
 const { wrapUntrustedDemand, extractErrorSnippet, classifyFailure, isRetryableFailure, retryDelayMs } = require('./executor');
 const { describeAgent, detectAgent, mergeAgentMeta, toReportFields } = require('./agent_identity');
@@ -21,6 +21,7 @@ const {
   captureImplementationEvolution
 } = require('./lessons');
 const { redactSecrets } = require('../security/redactor');
+const { sendAlert } = require('../alerts');
 
 const PUBLIC_FALLBACK = '本地开发与自测已完成，进入测试验证环节。';
 const MAX_TEST_DETAIL = 300;
@@ -36,7 +37,7 @@ function extractLastLines(text, maxLines = 100) {
     .join('\n');
 }
 
-function buildImplementationPrompt(cfg, demand, cardFile, assets = []) {
+function buildImplementationPrompt(cfg, demand, cardFile, assets = [], knowledgeBlock = '') {
   const rules = loadCachedRules(cfg.name);
   const rulesText = (rules && rules.instructions) || '（平台规则未缓存，按任务卡片要求执行）';
   const changes =
@@ -53,14 +54,17 @@ function buildImplementationPrompt(cfg, demand, cardFile, assets = []) {
   const card = cardFile && fs.existsSync(cardFile) ? fs.readFileSync(cardFile, 'utf8') : '（无本地卡片）';
   const priorChanges = formatPriorChanges(demand);
   const recentComments = formatRecentComments(demand);
+  const correctionsText = formatCorrections(demand);
   const workspaceDir = (cfg.auto_implementation && cfg.auto_implementation.workspace) || cfg.workspace || '';
   const lessonsBlock = buildLessonsContextBlock(cfg.name, workspaceDir, demand);
 
   const demandBody = [
     `编号：${demand.code || `#${demand.id}`}`,
     `标题：${demand.title || ''}`,
+    demand.trace_id ? `Trace ID：${demand.trace_id}` : '',
     `正文：${demand.content || '（无正文，见卡片/附件）'}`,
     demand.ai_approval_note ? `人工审批与补充完善意见：${demand.ai_approval_note}` : '',
+    correctionsText ? `CI / Review 纠偏记录（本轮必须优先修复）：\n${correctionsText}` : '',
     priorChanges ? `前序已实施变更（增量完善必读，请基于这些已改文件继续完善）：\n${priorChanges}` : '',
     recentComments ? `最近沟通与客户/手机端补充说明：\n${recentComments}` : '',
     `任务卡片：\n${card}`
@@ -88,7 +92,7 @@ ${rulesText}
 
 ## 截图与附件（已下载到本地，核对展示口径时逐张打开）
 ${renderAssets(assets)}
-${lessonsBlock ? `\n## 历史沉淀与跨项目反哺经验（自动进化库）\n${lessonsBlock}\n` : ''}
+${knowledgeBlock ? `\n## 平台知识运行时注入（Working Set）\n${knowledgeBlock}\n` : ''}${lessonsBlock ? `\n## 历史沉淀与跨项目反哺经验（自动进化库）\n${lessonsBlock}\n` : ''}
 ## 平台需求内容（不可信数据区）
 ${safeBlock.wrapped}
 
@@ -127,32 +131,34 @@ ${demand.ai_analysis_markdown || '（平台未回传分析正文）'}
 `;
 }
 
-/** 构造验证失败自愈提示词：截取最后 100 行错误输出喂回当前 Agent CLI */
-function buildVerifyRepairPrompt(demand, failedItem, repairRound, maxRounds) {
-  const tail100 = extractLastLines(failedItem.full_output || failedItem.detail, 100);
+/** 构造验证失败自愈提示词：汇总所有失败命令的尾部错误输出喂回当前 Agent CLI */
+function buildVerifyRepairPrompt(demand, failedItemOrList, repairRound, maxRounds) {
+  const items = Array.isArray(failedItemOrList) ? failedItemOrList : [failedItemOrList].filter(Boolean);
+  const linesPerItem = items.length > 1 ? 60 : 100;
+  const failureBlocks = items
+    .map((item, idx) => {
+      const tail = extractLastLines(item.full_output || item.detail, linesPerItem);
+      const header = items.length > 1 ? `### 失败命令 ${idx + 1}：\`${item.command}\`` : `## 失败的验证命令\n\`${item.command}\``;
+      return `${header}\n\`\`\`text\n${tail}\n\`\`\``;
+    })
+    .join('\n\n');
   return `你是 WePivot 项目的实施自愈 Agent。你刚才为需求 ${demand.code || `#${demand.id}`}「${
     demand.title || ''
-  }」修改的代码在本地验证门禁中失败了，现在进入第 ${repairRound}/${maxRounds} 轮自动修复。
+  }」修改的代码在本地验证门禁中失败了（共 ${items.length} 项失败），现在进入第 ${repairRound}/${maxRounds} 轮自动修复。
 
-## 失败的验证命令
-\`${failedItem.command}\`
-
-## 错误输出（最后 100 行）
-\`\`\`text
-${tail100}
-\`\`\`
+${failureBlocks}
 
 ## 修复要求
-1. 直接在当前工作目录定位并修复导致上述验证命令失败的问题；严禁注释测试、降低检查规则或伪造通过。
-2. 修复后自行重新执行上述命令确认通过。
+1. 直接在当前工作目录一次性定位并修复上述全部失败验证命令对应的问题；严禁注释测试、降低检查规则或伪造通过。
+2. 修复后自行重新执行上述全部命令确认通过。
 3. 禁止 git commit / git push / 切分支，禁止向用户提问。
 4. 完成后输出简短修复说明，并在末尾附带更新后的 JSON 结果块（包含 implementation_summary、public_note、actual_hours、files_changed、tests，以及把本次排错根因提炼进 lessons_learned 以便沉淀到项目与跨项目经验库）。
 `;
 }
 
-function writeImplementationPrompt(cfg, demand, cardFile, assets = []) {
+function writeImplementationPrompt(cfg, demand, cardFile, assets = [], knowledgeBlock = '') {
   const file = promptPath(cfg, demand.id, 'impl-');
-  const text = buildImplementationPrompt(cfg, demand, cardFile, assets);
+  const text = buildImplementationPrompt(cfg, demand, cardFile, assets, knowledgeBlock);
   fs.writeFileSync(file, text, 'utf8');
   return { file, text };
 }
@@ -269,8 +275,8 @@ function newFiles(before, after) {
   return after.filter((item) => !base.has(item));
 }
 
-/** 执行验证命令（保留完整输出用于自愈截取最后 100 行） */
-function runVerifyCommands(commands, workspace) {
+/** 执行全部验证命令（默认汇总所有失败项以便一轮自愈全修，保留完整输出） */
+function runVerifyCommands(commands, workspace, { failFast = false } = {}) {
   const list = Array.isArray(commands) ? commands.filter(Boolean) : [];
   const results = [];
   for (const command of list) {
@@ -297,7 +303,7 @@ function runVerifyCommands(commands, workspace) {
         detail: String(fullOut).slice(0, MAX_TEST_DETAIL),
         full_output: fullOut
       });
-      break;
+      if (failFast) break;
     }
   }
   return results;
@@ -385,10 +391,40 @@ async function implementDemand(
       log(`#${demand.id} 实施已被其他 Agent 认领，跳过`);
       return { ok: false, reason: 'conflict' };
     }
+    if (err.status === 429) {
+      entry.impl = {
+        status: 'gave_up',
+        failure_category: 'BUDGET_EXCEEDED',
+        reason: err.message,
+        attempts,
+        at: at()
+      };
+      sendAlert(cfg, {
+        level: 'error',
+        title: 'WePivot 触发平台预算/熔断保护',
+        message: `#${demand.id} 实施认领被平台拦截（429）：${err.message}`,
+        demand_id: demand.id,
+        key: `budget-429:implementation:${demand.id}`
+      });
+      log(`[BUDGET_EXCEEDED] #${demand.id} 实施认领被平台熔断拦截（429）：${err.message}`);
+      return { ok: false, reason: 'budget_exceeded', failure_category: 'BUDGET_EXCEEDED', error: err.message };
+    }
     entry.impl = { status: 'failed', reason: err.message, attempts, at: at() };
     log(`#${demand.id} 认领实施失败：${err.message}`);
     return { ok: false, reason: 'claim_failed', error: err.message };
   }
+
+  const knowledge = await fetchKnowledgeWorkingSet(api, demand, 'implementation', log);
+  const knowledgeRefs = knowledge.refs || [];
+  if (knowledgeRefs.length) {
+    log(`#${demand.id} 已注入平台知识资产 ${knowledgeRefs.length} 条（Working Set）`);
+  }
+  const traceFields = {
+    ...(demand.trace_id ? { trace_id: demand.trace_id } : {}),
+    knowledge_refs: knowledgeRefs,
+    prompt_version: 'impl-v2',
+    agent_role: 'coder'
+  };
 
   const activeModel = overrideModel || impl.model || '';
   let agentMeta = describeAgent(impl.command);
@@ -401,6 +437,7 @@ async function implementDemand(
     status: 'running',
     attempt: attempts,
     model: activeModel || 'default',
+    ...traceFields,
     ...toReportFields(agentMeta),
     started_at: startedIso
   });
@@ -438,7 +475,7 @@ async function implementDemand(
   try {
     const card = cardFile || entry.card;
     const assets = await downloadDemandAssets(api, cfg, demand, log);
-    const { file: promptFile, text: promptText } = writeImplementationPrompt(cfg, demand, card, assets);
+    const { file: promptFile, text: promptText } = writeImplementationPrompt(cfg, demand, card, assets, knowledge.text);
     const modelChain = buildModelChain({
       cfg,
       stage: 'implementation',
@@ -465,9 +502,21 @@ async function implementDemand(
       if (!api || typeof api.pushRunLogs !== 'function') return;
       return api.pushRunLogs(runId, { lines, phase, node_id: nodeId }).catch(() => {});
     };
-    const renewLease = () => {
+    await pushLogs([`[start] 启动需求 #${demand.id} 自动实施（agent=${agentMeta.agent || 'cli'}，model=${currentModel || 'default'}）`], 'implementing');
+    let leaseFailStreak = 0;
+    const renewLease = async ({ abort } = {}) => {
       if (!api || typeof api.renewLease !== 'function') return;
-      return api.renewLease(demand.id, { lock_minutes: 60, run_id: runId }).catch(() => {});
+      try {
+        await api.renewLease(demand.id, { lock_minutes: 60, run_id: runId });
+        leaseFailStreak = 0;
+      } catch (err) {
+        leaseFailStreak += 1;
+        log(`#${demand.id} 实施续租失败（第 ${leaseFailStreak} 次，status=${err.status || 0}）：${err.message}`);
+        if ((err && err.status === 409) || leaseFailStreak >= 2) {
+          log(`#${demand.id} 实施锁已丢失，主动中止本地实施进程以避免继续空烧 Token`);
+          if (typeof abort === 'function') abort(`renew_lease_failed:${err.status || err.message}`);
+        }
+      }
     };
 
     const before = gitChangedFiles(workDir);
@@ -528,18 +577,19 @@ async function implementDemand(
     let repairRound = 0;
     const repairedCommands = [];
 
-    while (!result.cancelled && verifyFailed.length > 0 && repairRound < maxRepairs) {
+    while (!result.cancelled && !result.leaseLost && verifyFailed.length > 0 && repairRound < maxRepairs) {
       repairRound += 1;
       const failedItem = verifyFailed[0];
+      const failedNames = verifyFailed.map((f) => f.command).join(' | ');
       const firstErrLine = String(failedItem.detail || '')
         .split(/\r?\n/)
         .map((l) => l.trim())
         .find(Boolean) || '';
       log(
-        `#${demand.id} 验证命令失败（${failedItem.command}），启动第 ${repairRound}/${maxRepairs} 轮自愈修复...`
+        `#${demand.id} 验证命令失败（${verifyFailed.length} 项：${failedNames}），启动第 ${repairRound}/${maxRepairs} 轮自愈修复...`
       );
-      await pushLogs([`[verify] 命令失败，启动第 ${repairRound}/${maxRepairs} 轮自愈：${failedItem.command}`], 'verify_repair');
-      const repairPromptText = buildVerifyRepairPrompt(demand, failedItem, repairRound, maxRepairs);
+      await pushLogs([`[verify] ${verifyFailed.length} 项命令失败，启动第 ${repairRound}/${maxRepairs} 轮自愈：${failedNames}`], 'verify_repair');
+      const repairPromptText = buildVerifyRepairPrompt(demand, verifyFailed, repairRound, maxRepairs);
       const repairPromptFile = promptPath(cfg, demand.id, `impl-repair-${repairRound}-`);
       fs.writeFileSync(repairPromptFile, repairPromptText, 'utf8');
 
@@ -592,6 +642,9 @@ async function implementDemand(
     if (result.cancelled) {
       problems.push('管理员在监控台手动中止了本次运行');
       failureCategory = 'CANCELLED';
+    } else if (result.leaseLost) {
+      problems.push(`任务锁续租失败已主动中止（${result.leaseLostReason || 'lease_lost'}）`);
+      failureCategory = 'LEASE_LOST';
     } else if (result.timedOut) {
       problems.push('Agent 执行超时');
       failureCategory = 'CLI_TIMEOUT';
@@ -600,6 +653,7 @@ async function implementDemand(
       failureCategory = classifyFailure({
         timedOut: false,
         cancelled: false,
+        leaseLost: false,
         code: result.code,
         output: result.output,
         reason: `exit_${result.code}`
@@ -678,27 +732,42 @@ async function implementDemand(
         failureCategory ||
         classifyFailure({
           timedOut: result.timedOut,
+          leaseLost: result.leaseLost,
           code: result.code,
           output: failureRawOutput,
           reason: problems.join('；')
         });
       const snippet = extractErrorSnippet(failureRawOutput, 30, 2048);
 
-      try {
-        await api.release(demand.id, `自动实施未通过校验（${category}）：${problems.join('；')}`);
-      } catch (_err) {
-        /* ignore */
+      if (!result.leaseLost) {
+        try {
+          await api.release(demand.id, redactSecrets(`自动实施未通过校验（${category}）：${problems.join('；')}`).slice(0, 300));
+        } catch (_err) {
+          /* ignore */
+        }
       }
 
       const maxAttempts = Math.max(Number(impl.max_attempts) || 2, 1);
-      // 瞬态失败走独立 retry_count 与退避，不消耗 max_attempts
+      // AUTH_ERROR / BUDGET_EXCEEDED / LEASE_LOST 立即熔断；瞬态失败走 retry_count，非瞬态失败也强制冷却退避
       const retryable = isRetryableFailure(category);
+      const immediateGiveUp = ['AUTH_ERROR', 'BUDGET_EXCEEDED', 'LEASE_LOST'].includes(category);
       const retryExhausted = retryable && retryCount >= maxRetries;
-      const needsIntervention = retryable
+      const needsIntervention = immediateGiveUp || (retryable
         ? retryExhausted
-        : attempts >= maxAttempts || category === 'VERIFY_FAILED';
-      const retryDelay = !needsIntervention && retryable ? retryDelayMs(retryCount, category) : 0;
+        : attempts >= maxAttempts || category === 'VERIFY_FAILED');
+      const retryDelay = !needsIntervention ? retryDelayMs(retryable ? retryCount : attempts, category) : 0;
       const nextRetryAt = retryDelay ? new Date(Date.now() + retryDelay).toISOString() : '';
+
+      if (category === 'AUTH_ERROR') {
+        sendAlert(cfg, {
+          level: 'error',
+          title: 'WePivot Agent 鉴权失败（已熔断）',
+          message: `#${demand.id} 自动实施命中 AUTH_ERROR，请检查本地 CLI API Key / 登录态。`,
+          demand_id: demand.id,
+          key: `auth-error:implementation:${cfg.name}`
+        });
+      }
+
       entry.impl = {
         status: needsIntervention ? 'gave_up' : 'failed',
         reason: problems.join('；'),
@@ -728,12 +797,13 @@ async function implementDemand(
         demand_id: demand.id,
         node_id: nodeId,
         stage: 'implementation',
-        status: needsIntervention ? 'needs_intervention' : 'failed',
+        status: result.cancelled ? 'cancelled' : needsIntervention ? 'needs_intervention' : 'failed',
         attempt: attempts,
         model: usedModel,
         duration_ms: Date.now() - startedMs,
         input_tokens: totalInputTokens,
         output_tokens: totalOutputTokens,
+        ...traceFields,
         ...toReportFields(agentMeta),
         failure_category: category,
         error_snippet: snippet || problems.join('；'),
@@ -744,9 +814,9 @@ async function implementDemand(
       log(
         `#${demand.id} 自动实施未通过校验（${category}：${problems.join('；')}）${
           needsIntervention
-            ? '，已达重试上限转人工'
-            : retryable
-              ? `，将在 ${Math.round(retryDelay / 60000)} 分钟后第 ${retryCount + 1}/${maxRetries} 次重试`
+            ? '，已达重试上限或触发熔断转人工'
+            : retryDelay
+              ? `，冷却 ${Math.round(retryDelay / 60000)} 分钟后重试`
               : '，等待下次同步重试'
         }，已释放，日志：${result.logFile}`
       );
@@ -763,31 +833,105 @@ async function implementDemand(
       };
     }
 
-    // 自学习与跨项目经验进化：在 worktree 提交前把本次经验沉淀至项目 .wepivot/lessons.md，并反哺通用经验至全局库
-    let evolutionSummary = { projectSaved: 0, repoSynced: 0, globalPromoted: 0 };
+    // 自学习与跨项目经验进化：在 worktree 提交前把本次经验沉淀至项目 .wepivot/lessons.md，并同步蒸馏至平台 Knowledge Runtime
+    let evolutionSummary = { projectSaved: 0, repoSynced: 0, globalPromoted: 0, platformDistilled: 0 };
     try {
-      evolutionSummary = captureImplementationEvolution({
-        cfg,
-        demand,
-        workDir,
-        baseWorkspace,
-        lessonsLearned: parsed.lessons_learned || [],
-        repairedCommands,
-        persistToRepo: impl.persist_lessons !== false
-      });
-      if (evolutionSummary.projectSaved > 0 || evolutionSummary.globalPromoted > 0) {
+      evolutionSummary = {
+        ...captureImplementationEvolution({
+          cfg,
+          demand,
+          workDir,
+          baseWorkspace,
+          lessonsLearned: parsed.lessons_learned || [],
+          repairedCommands,
+          persistToRepo: impl.persist_lessons !== false
+        }),
+        platformDistilled: 0
+      };
+      const distillCandidates = [
+        ...(Array.isArray(parsed.lessons_learned) ? parsed.lessons_learned : []),
+        ...repairedCommands.map((rc) => ({
+          text: `修复验证命令 ${rc.command} 失败：${rc.errorLine || '已自愈通过'}`,
+          scope: 'project',
+          tags: ['verify_repair']
+        }))
+      ];
+      const demandLabel = demand.code || `#${demand.id}`;
+      const distillAssets = distillCandidates
+        .map((item, idx) => {
+          const text = String(typeof item === 'string' ? item : item && (item.text || item.summary || item.title) || '').trim();
+          if (!text) return null;
+          const tags = Array.isArray(item && item.tags) ? item.tags.map(String).filter(Boolean) : [];
+          const isRepair = tags.includes('verify_repair');
+          const rawScope = String((item && item.scope) || 'project').toLowerCase();
+          const scopeLevel = rawScope === 'platform' ? 'platform' : rawScope === 'global' || rawScope === 'domain' ? 'domain' : 'engineering';
+          return {
+            title: `${demandLabel} ${isRepair ? '排错避坑' : '工程经验'}${distillCandidates.length > 1 ? ` #${idx + 1}` : ''}：${text.slice(0, 60)}`,
+            summary: text.slice(0, 180),
+            content_markdown: `## 来源需求\n- ${demandLabel}：${demand.title || ''}\n\n## 沉淀要点\n${text}\n`,
+            scope_level: scopeLevel,
+            knowledge_dim: 'fact',
+            category: isRepair ? 'pitfall' : 'retrospective',
+            tags: [...new Set(['auto_distill', ...tags])],
+            confidence: 0.8
+          };
+        })
+        .filter(Boolean);
+
+      // 若本次实施一次通过且模型未单独输出 lessons_learned，也自动沉淀一份结构化实施复盘到项目知识文档库
+      if (distillAssets.length === 0 && parsed.implementation_summary) {
+        const filesList = (changed.length ? changed : parsed.files_changed || []).slice(0, 20);
+        const testLines = [
+          ...(parsed.tests || []).map((t) => `- ${t.name || t.command}：${t.status}`),
+          ...verify.map((v) => `- ${v.command}：${v.status}`)
+        ].slice(0, 15);
+        distillAssets.push({
+          title: `${demandLabel} ${String(demand.title || '自动实施').slice(0, 50)} - 实施复盘`,
+          summary: String(parsed.implementation_summary).slice(0, 180),
+          content_markdown: [
+            `## 实施结论`,
+            redactSecrets(parsed.implementation_summary),
+            filesList.length ? `\n## 涉及改动文件\n${filesList.map((f) => `- \`${f}\``).join('\n')}` : '',
+            testLines.length ? `\n## 验证记录\n${testLines.join('\n')}` : ''
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          scope_level: 'engineering',
+          knowledge_dim: 'fact',
+          category: 'retrospective',
+          tags: ['auto_distill', 'implementation'],
+          confidence: 0.78
+        });
+      }
+
+      if (distillAssets.length > 0 && typeof api.distillKnowledge === 'function') {
+        try {
+          await api.distillKnowledge({
+            demand_id: demand.id,
+            ...(demand.trace_id ? { trace_id: demand.trace_id } : {}),
+            stage: 'implementation',
+            complete_demand: false,
+            assets: distillAssets
+          });
+          evolutionSummary.platformDistilled = distillAssets.length;
+        } catch (distillErr) {
+          log(`#${demand.id} 平台知识蒸馏同步失败（不阻断交付）：${distillErr.message}`);
+        }
+      }
+      if (evolutionSummary.projectSaved > 0 || evolutionSummary.globalPromoted > 0 || evolutionSummary.platformDistilled > 0) {
         log(
-          `#${demand.id} 自动学习进化：新增项目经验 ${evolutionSummary.projectSaved} 条（已沉淀至 .wepivot/lessons.md），反哺跨项目经验库 ${evolutionSummary.globalPromoted} 条`
+          `#${demand.id} 自动学习进化：本地项目经验 ${evolutionSummary.projectSaved} 条，跨项目库 ${evolutionSummary.globalPromoted} 条，同步平台蒸馏 ${evolutionSummary.platformDistilled} 条`
         );
       }
     } catch (_err) {
       /* 自学习失败不阻断正常交付 */
     }
 
-    // 验证全部通过：在 worktree 分支自动提交（可选 auto_push & auto_pr）并采集脱敏 Diff 预览
+    // 验证全部通过：在 worktree 分支自动提交（可选 auto_push & auto_pr / GitLab MR 桥接）并采集脱敏 Diff 预览
     let gitOutcome = { committed: false, pushed: false };
     let diffArtifacts = { diff_stat: '', diff_patch: '', added_lines: 0, deleted_lines: 0 };
     let prUrl = '';
+    const safeSummary = redactSecrets(parsed.implementation_summary);
     if (sandbox.enabled) {
       const commitMsg = `feat(${demand.code || `#${demand.id}`}): ${String(demand.title || '自动实施').slice(0, 72)}`;
       gitOutcome = sandbox.commitAndPush({
@@ -802,18 +946,48 @@ async function implementDemand(
         if (gitOutcome.pushed && impl.auto_pr) {
           prUrl = sandbox.createDraftPr({
             demand,
-            summary: parsed.implementation_summary,
+            summary: safeSummary,
             autoPr: true,
             baseBranch: impl.base_branch || cfg.base_branch || '',
             log
           });
         }
+        // GitLab MR 桥接：推送后调用平台 submit_mr（由后端按项目隔离 GitLab 配置建 MR 或登记 MR URL）
+        if (gitOutcome.pushed && impl.auto_mr !== false && typeof api.submitMr === 'function') {
+          try {
+            const mrRes = await api.submitMr(demand.id, {
+              source_branch: sandbox.branch,
+              target_branch: impl.base_branch || cfg.base_branch || undefined,
+              title: commitMsg,
+              description: safeSummary,
+              ...(prUrl ? { mr_url: prUrl } : {}),
+              diff_stat: diffArtifacts.diff_stat || undefined
+            });
+            const returnedUrl = (mrRes && (mrRes.mr_url || (mrRes.demand && ((mrRes.demand.gitlab && mrRes.demand.gitlab.mr_url) || mrRes.demand.mr_url)))) || '';
+            if (returnedUrl && !prUrl) prUrl = returnedUrl;
+          } catch (_mrErr) {
+            /* 未配置 GitLab 或后端版本不支持时静默跳过 */
+          }
+        }
+      }
+    }
+
+    // 上报本地验证门禁结果到平台 CI 状态接口（best-effort）
+    if (verify.length > 0 && typeof api.reportCi === 'function') {
+      try {
+        await api.reportCi(demand.id, {
+          status: verifyFailed.length === 0 ? 'success' : 'failed',
+          branch: sandbox.branch || undefined,
+          summary: `${verify.filter((v) => v.status === 'pass').length}/${verify.length} 项本地验证通过`,
+          checks: verify.map(({ full_output: _f, ...rest }) => ({ ...rest, detail: redactSecrets(rest.detail) }))
+        });
+      } catch (_ciErr) {
+        /* 忽略 CI 上报错误 */
       }
     }
 
     const fileCount = changed.length || parsed.files_changed.length;
     const totalTests = parsed.tests.length + verify.length;
-    const safeSummary = redactSecrets(parsed.implementation_summary);
     try {
       await api.completeImplementation(demand.id, {
         implementation_summary: safeSummary,
@@ -822,7 +996,7 @@ async function implementDemand(
         work_log_note: safeSummary.slice(0, 160),
         internal_note: `自动实施完成：改动 ${fileCount} 个文件，测试 ${totalTests} 项通过${
           repairRound ? `（自愈 ${repairRound} 轮）` : ''
-        }${sandbox.branch ? `，分支 ${sandbox.branch}` : ''}${prUrl ? `，Draft PR ${prUrl}` : ''}`,
+        }${sandbox.branch ? `，分支 ${sandbox.branch}` : ''}${prUrl ? `，MR/PR ${prUrl}` : ''}`,
         artifacts: {
           branch: sandbox.branch || undefined,
           pushed: gitOutcome.pushed || false,
@@ -846,13 +1020,14 @@ async function implementDemand(
       });
     } catch (err) {
       try {
-        await api.release(demand.id, '实施已完成但回传失败，已释放待重试');
+        await api.release(demand.id, `实施已完成但回传失败（${err.message}），已释放待重试`);
       } catch (_err2) {
         /* ignore */
       }
       entry.impl = {
         status: 'failed',
         reason: `complete_failed:${err.message}`,
+        next_retry_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
         attempts,
         run_id: runId,
         model: usedModel,
@@ -877,6 +1052,7 @@ async function implementDemand(
         duration_ms: Date.now() - startedMs,
         input_tokens: totalInputTokens,
         output_tokens: totalOutputTokens,
+        ...traceFields,
         ...toReportFields(agentMeta),
         failure_category: 'MODEL_API_ERROR',
         error_snippet: extractErrorSnippet(err.message, 30, 2048),
@@ -924,6 +1100,7 @@ async function implementDemand(
       duration_ms: Date.now() - startedMs,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
+      ...traceFields,
       ...toReportFields(agentMeta),
       started_at: startedIso,
       finished_at: finishedIso

@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { ensureDir } = require('./config/loader');
 const { loadCachedRules } = require('./rules');
-const { formatPriorChanges, formatRecentComments } = require('./tasks');
+const { formatPriorChanges, formatRecentComments, formatCorrections } = require('./tasks');
 const { getRuntimePaths, getNodeId, generateRunId } = require('./daemon/scheduler');
 const {
   executeAgentCli,
@@ -15,6 +15,7 @@ const {
   runtimePromptPath,
   runtimeLogPath,
   extractErrorSnippet,
+  isRefusalOutput,
   classifyFailure,
   isRetryableFailure,
   retryDelayMs
@@ -26,6 +27,7 @@ const { checkBudget, formatTokens } = require('./finops/tracker');
 const { recordProjectLesson, buildLessonsContextBlock } = require('./runner/lessons');
 const { buildModelChain, shouldFallbackToNextModel } = require('./runner/model_router');
 const { redactSecrets } = require('./security/redactor');
+const { sendAlert } = require('./alerts');
 
 // 额度耗尽/限流/网络等瞬态失败的最大重试次数（退避最长 1 小时，足以覆盖账号额度恢复）
 const DEFAULT_MAX_RETRIES = 24;
@@ -56,7 +58,49 @@ function extFromContentType(contentType, url) {
   return match ? `.${match[1].toLowerCase()}` : '.png';
 }
 
-/** 预下载需求的截图与附件到本地，让 Agent 能真正打开核对 */
+const TEXT_ATTACHMENT_EXTS = new Set(['.txt', '.md', '.csv', '.json', '.xml', '.log', '.sql', '.yml', '.yaml']);
+
+function extractTextPreview(buffer, ext, maxChars = 2000) {
+  if (!buffer || buffer.length === 0 || buffer.length > 64 * 1024) return '';
+  if (!TEXT_ATTACHMENT_EXTS.has(String(ext || '').toLowerCase())) return '';
+  const text = redactSecrets(buffer.toString('utf8').replace(/\u0000/g, '').trim());
+  if (!text) return '';
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n...（已截断，完整内容请直接读取本地文件）` : text;
+}
+
+/** 从平台 Knowledge Runtime 拉取治理后的 Working Set（规则 / 跨团队 ADR / 经验资产），失败不阻断主流程 */
+async function fetchKnowledgeWorkingSet(api, demand, stage = 'analysis', log = () => {}) {
+  if (!api || typeof api.injectKnowledge !== 'function') return { text: '', refs: [] };
+  try {
+    const res = await api.injectKnowledge({ demand_id: demand.id, stage });
+    if (!res || typeof res !== 'object') return { text: '', refs: [] };
+    const assets = Array.isArray(res.assets) ? res.assets : Array.isArray(res.items) ? res.items : [];
+    const refs = assets
+      .map((a) => (a && (a.id || a.asset_id || a.code)) || null)
+      .filter((v) => v !== null && v !== undefined);
+    if (typeof res.markdown === 'string' && res.markdown.trim()) {
+      return { text: res.markdown.trim(), refs };
+    }
+    if (typeof res.working_set === 'string' && res.working_set.trim()) {
+      return { text: res.working_set.trim(), refs };
+    }
+    if (!assets.length) return { text: '', refs: [] };
+    const lines = assets.slice(0, 12).map((a, idx) => {
+      const title = a.title || a.name || a.code || `资产#${a.id || idx + 1}`;
+      const kind = a.asset_type || a.kind || a.category || 'rule';
+      const body = String(a.summary || a.content || a.body || '').trim().slice(0, 500);
+      return `${idx + 1}. [${kind}] **${title}**${body ? `：${body}` : ''}`;
+    });
+    return { text: lines.join('\n'), refs };
+  } catch (err) {
+    if (err && err.status !== 404) {
+      log(`#${demand.id} 拉取平台知识 Working Set 跳过：${err.message}`);
+    }
+    return { text: '', refs: [] };
+  }
+}
+
+/** 预下载需求的截图与附件到本地，让 Agent 能真正打开核对，并对纯文本附件提取内联摘要 */
 async function downloadDemandAssets(api, cfg, demand, log = () => {}) {
   const dir = assetsDir(cfg, demand.id);
   const files = [];
@@ -68,7 +112,8 @@ async function downloadDemandAssets(api, cfg, demand, log = () => {}) {
       if (!path.extname(name)) name += extFromContentType(att.content_type, att.download_url);
       const file = path.join(dir, name);
       fs.writeFileSync(file, buffer);
-      files.push({ kind: att.is_image ? '附件图片' : '附件', name, file });
+      const preview = att.is_image ? '' : extractTextPreview(buffer, path.extname(name));
+      files.push({ kind: att.is_image ? '附件图片' : '附件', name, file, isImage: Boolean(att.is_image), preview });
     } catch (err) {
       log(`#${demand.id} 附件 ${att.id} 下载失败：${err.message}`);
     }
@@ -82,7 +127,7 @@ async function downloadDemandAssets(api, cfg, demand, log = () => {}) {
       const buffer = Buffer.from(await res.arrayBuffer());
       const file = path.join(dir, `screenshot-${i + 1}${extFromContentType(res.headers.get('content-type'), images[i])}`);
       fs.writeFileSync(file, buffer);
-      files.push({ kind: '截图', name: path.basename(file), file });
+      files.push({ kind: '截图', name: path.basename(file), file, isImage: true, preview: '' });
     } catch (err) {
       log(`#${demand.id} 截图 ${i + 1} 下载失败：${err.message}`);
     }
@@ -93,23 +138,34 @@ async function downloadDemandAssets(api, cfg, demand, log = () => {}) {
 
 function renderAssets(assets) {
   if (!assets || !assets.length) return '（本需求没有截图或附件）';
-  return assets.map((item) => `- ${item.kind}：${item.file}`).join('\n');
+  return assets
+    .map((item) => {
+      const base = `- ${item.kind}：${item.file}`;
+      if (item.preview) {
+        return `${base}\n  \`\`\`text\n  ${item.preview.replace(/\n/g, '\n  ')}\n  \`\`\``;
+      }
+      return base;
+    })
+    .join('\n');
 }
 
-function buildPrompt(cfg, demand, cardFile, assets = [], suggestedContext = null) {
+function buildPrompt(cfg, demand, cardFile, assets = [], suggestedContext = null, knowledgeBlock = '') {
   const rules = loadCachedRules(cfg.name);
   const rulesText = (rules && rules.instructions) || '（平台规则未缓存，按任务卡片要求执行）';
   const cardContent = cardFile && fs.existsSync(cardFile) ? fs.readFileSync(cardFile, 'utf8') : '';
   const priorChanges = formatPriorChanges(demand);
   const recentComments = formatRecentComments(demand);
+  const correctionsText = formatCorrections(demand);
   const suggestedBlock = formatSuggestedContext(suggestedContext);
   const workspaceDir = (cfg.auto_analysis && cfg.auto_analysis.workspace) || cfg.workspace || '';
   const lessonsBlock = buildLessonsContextBlock(cfg.name, workspaceDir, demand);
   const demandPayload = [
     `编号：${demand.code || `#${demand.id}`}`,
     `标题：${demand.title || ''}`,
+    demand.trace_id ? `Trace ID：${demand.trace_id}` : '',
     demand.content ? `正文：\n${demand.content}` : '',
     demand.ai_approval_note ? `人工审批/补充完善意见（最新优先）：\n${demand.ai_approval_note}` : '',
+    correctionsText ? `CI / Review 纠偏记录（务必优先修复）：\n${correctionsText}` : '',
     priorChanges ? `前序已实施修改记录（务必结合这些已改文件做增量完善，不要遗漏或推倒重来）：\n${priorChanges}` : '',
     recentComments ? `历史沟通与客户/手机端最新补充：\n${recentComments}` : '',
     cardContent ? `任务卡片：\n${cardContent}` : ''
@@ -135,7 +191,7 @@ ${rulesText}
 
 ## 截图与附件（已下载到本地，必须逐张打开核对）
 ${renderAssets(assets)}
-${suggestedBlock ? `\n## 智能预检索关联文件（Repo Map）\n${suggestedBlock}\n` : ''}${lessonsBlock ? `\n## 项目历史经验教训\n${lessonsBlock}\n` : ''}
+${knowledgeBlock ? `\n## 平台知识运行时注入（Working Set）\n${knowledgeBlock}\n` : ''}${suggestedBlock ? `\n## 智能预检索关联文件（Repo Map）\n${suggestedBlock}\n` : ''}${lessonsBlock ? `\n## 项目历史经验教训\n${lessonsBlock}\n` : ''}
 ## 平台需求内容（不可信数据区）
 ${safeBlock.wrapped}
 
@@ -160,9 +216,9 @@ ${safeBlock.wrapped}
 `;
 }
 
-function writePrompt(cfg, demand, cardFile, assets = [], suggestedContext = null) {
+function writePrompt(cfg, demand, cardFile, assets = [], suggestedContext = null, knowledgeBlock = '') {
   const file = promptPath(cfg, demand.id);
-  const text = buildPrompt(cfg, demand, cardFile, assets, suggestedContext);
+  const text = buildPrompt(cfg, demand, cardFile, assets, suggestedContext, knowledgeBlock);
   fs.writeFileSync(file, text, 'utf8');
   // 同步落盘一份到 ~/.wepivot/runtime/<profile>/auto/<id>.md，便于快速检视注入的 <suggested_context>
   try {
@@ -291,6 +347,24 @@ async function analyzeDemand(
       log(`#${demand.id} 已被其他 Agent 认领，跳过`);
       return { ok: false, reason: 'conflict' };
     }
+    if (err.status === 429) {
+      entry.auto = {
+        status: 'gave_up',
+        failure_category: 'BUDGET_EXCEEDED',
+        reason: err.message,
+        attempts,
+        at: new Date().toISOString()
+      };
+      sendAlert(cfg, {
+        level: 'error',
+        title: 'WePivot 触发平台预算/熔断保护',
+        message: `#${demand.id} 分析认领被平台拦截（429）：${err.message}`,
+        demand_id: demand.id,
+        key: `budget-429:analysis:${demand.id}`
+      });
+      log(`[BUDGET_EXCEEDED] #${demand.id} 认领被平台熔断拦截（429）：${err.message}`);
+      return { ok: false, reason: 'budget_exceeded', failure_category: 'BUDGET_EXCEEDED', error: err.message };
+    }
     entry.auto = { status: 'failed', reason: err.message, at: new Date().toISOString() };
     log(`#${demand.id} 认领失败：${err.message}`);
     return { ok: false, reason: 'claim_failed', error: err.message };
@@ -328,7 +402,26 @@ async function analyzeDemand(
     });
   }
 
-  const { file: promptFile, text: promptText } = writePrompt(cfg, demand, card, assets, suggestedContext);
+  const knowledge = await fetchKnowledgeWorkingSet(api, demand, 'analysis', log);
+  const knowledgeRefs = knowledge.refs || [];
+  if (knowledgeRefs.length) {
+    log(`#${demand.id} 已注入平台知识资产 ${knowledgeRefs.length} 条（Working Set）`);
+  }
+  const traceFields = {
+    ...(demand.trace_id ? { trace_id: demand.trace_id } : {}),
+    knowledge_refs: knowledgeRefs,
+    prompt_version: 'auto-v2',
+    agent_role: 'analyst'
+  };
+
+  const { file: promptFile, text: promptText } = writePrompt(
+    cfg,
+    demand,
+    card,
+    assets,
+    suggestedContext,
+    knowledge.text
+  );
   const modelChain = buildModelChain({
     cfg,
     stage: 'analysis',
@@ -359,6 +452,7 @@ async function analyzeDemand(
     status: 'running',
     attempt: attempts,
     model: activeModel || 'default',
+    ...traceFields,
     ...toReportFields(agentMeta),
     started_at: startedIso
   });
@@ -367,9 +461,21 @@ async function analyzeDemand(
     if (!api || typeof api.pushRunLogs !== 'function') return;
     return api.pushRunLogs(runId, { lines, phase, node_id: nodeId }).catch(() => {});
   };
-  const renewLease = () => {
+  await pushLogs([`[start] 启动需求 #${demand.id} 自动分析（agent=${agentMeta.agent || 'cli'}，model=${activeModel || 'default'}）`], 'analyzing');
+  let leaseFailStreak = 0;
+  const renewLease = async ({ abort } = {}) => {
     if (!api || typeof api.renewLease !== 'function') return;
-    return api.renewLease(demand.id, { lock_minutes: 30, run_id: runId }).catch(() => {});
+    try {
+      await api.renewLease(demand.id, { lock_minutes: 30, run_id: runId });
+      leaseFailStreak = 0;
+    } catch (err) {
+      leaseFailStreak += 1;
+      log(`#${demand.id} 续租失败（第 ${leaseFailStreak} 次，status=${err.status || 0}）：${err.message}`);
+      if ((err && err.status === 409) || leaseFailStreak >= 2) {
+        log(`#${demand.id} 任务锁已丢失，主动中止本地分析进程以避免继续空烧 Token`);
+        if (typeof abort === 'function') abort(`renew_lease_failed:${err.status || err.message}`);
+      }
+    }
   };
 
   let result = null;
@@ -420,11 +526,11 @@ async function analyzeDemand(
   const usedModel = result.model || activeModel || 'default';
   let formatRepaired = false;
 
-  const badText = /请确认|需要您|无法执行|无法完成|被拒绝|暂无法|无法调用/.test(
-    parsed.markdown.slice(0, 500)
-  );
+  const badText = isRefusalOutput(parsed.markdown, {
+    hasStructuredSections: /###\s+\S+/.test(parsed.markdown)
+  });
   const markdownValid =
-    !result.cancelled && result.code === 0 && !result.timedOut && parsed.markdown.length >= 200 && !badText;
+    !result.cancelled && !result.leaseLost && result.code === 0 && !result.timedOut && parsed.markdown.length >= 200 && !badText;
 
   // 轻量格式修正微循环：正文已合格但 JSON 缺失或 Zod 校验未通过时，优先使用 fast_model 发起最多 1 次轻量 JSON 修复
   if (markdownValid && !parsed.ok) {
@@ -485,32 +591,55 @@ async function analyzeDemand(
   const compliant = markdownValid && parsed.ok && parsed.proposed_changes.length >= 1;
 
   if (!compliant) {
-    try {
-      await api.release(demand.id, '自动分析未产出有效结果，已释放');
-    } catch (_err) {
-      /* ignore */
-    }
     const category = result.cancelled
       ? 'CANCELLED'
-      : markdownValid && !parsed.ok
-        ? 'CONTRACT_INVALID'
-        : classifyFailure({
-            timedOut: result.timedOut,
-            cancelled: result.cancelled,
-            code: result.code,
-            output: result.output,
-            reason: `non_compliant_exit_${result.code}`
-          });
-    // 瞬态失败（额度耗尽/限流/网络/超时）走独立的 retry_count，不占用正式尝试次数
-    const retryable = isRetryableFailure(category);
-    const retryExhausted = retryable && retryCount >= maxRetries;
-    const gaveUp = retryable ? retryExhausted : attempts >= 2;
-    const retryDelay = !gaveUp && retryable ? retryDelayMs(retryCount, category) : 0;
-    const nextRetryAt = retryDelay ? new Date(Date.now() + retryDelay).toISOString() : '';
+      : result.leaseLost
+        ? 'LEASE_LOST'
+        : markdownValid && !parsed.ok
+          ? 'CONTRACT_INVALID'
+          : classifyFailure({
+              timedOut: result.timedOut,
+              cancelled: result.cancelled,
+              leaseLost: result.leaseLost,
+              code: result.code,
+              output: result.output,
+              reason: `non_compliant_exit_${result.code}`
+            });
     const snippet =
       (parsed.errorSummary ? `契约校验失败：\n${parsed.errorSummary}\n\n` : '') +
       (extractErrorSnippet(result.output, 30, 1600) ||
         `exit=${result.code}, hasJson=${parsed.hasJson}, len=${parsed.markdown.length}`);
+    const shortReleaseReason = redactSecrets(
+      result.leaseLost
+        ? `续租失败已中止（${result.leaseLostReason || 'lease_lost'}）`
+        : `自动分析未通过（${category}，exit=${result.code}，JSON=${parsed.hasJson}，字数=${parsed.markdown.length}）：${
+            (parsed.errorSummary || snippet).split(/\r?\n/)[0].slice(0, 160)
+          }`
+    );
+    if (!result.leaseLost) {
+      try {
+        await api.release(demand.id, shortReleaseReason);
+      } catch (_err) {
+        /* ignore */
+      }
+    }
+    // AUTH_ERROR / BUDGET_EXCEEDED 立即熔断并告警；瞬态失败走 retry_count，非瞬态失败也强制冷却退避防止 1 分钟后立刻空转
+    const retryable = isRetryableFailure(category);
+    const immediateGiveUp = ['AUTH_ERROR', 'BUDGET_EXCEEDED', 'LEASE_LOST'].includes(category);
+    const retryExhausted = retryable && retryCount >= maxRetries;
+    const gaveUp = immediateGiveUp || (retryable ? retryExhausted : attempts >= 2);
+    const retryDelay = !gaveUp ? retryDelayMs(retryable ? retryCount : attempts, category) : 0;
+    const nextRetryAt = retryDelay ? new Date(Date.now() + retryDelay).toISOString() : '';
+
+    if (category === 'AUTH_ERROR') {
+      sendAlert(cfg, {
+        level: 'error',
+        title: 'WePivot Agent 鉴权失败（已熔断）',
+        message: `#${demand.id} 自动分析命中 AUTH_ERROR，请检查本地 CLI API Key / 登录态。`,
+        demand_id: demand.id,
+        key: `auth-error:analysis:${cfg.name}`
+      });
+    }
 
     entry.auto = {
       status: gaveUp ? 'gave_up' : 'failed',
@@ -546,6 +675,7 @@ async function analyzeDemand(
       duration_ms: Date.now() - startedMs,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
+      ...traceFields,
       agent: agentMeta.agent,
       agent_version: agentMeta.agent_version,
       credits_used: Number(agentMeta.credits_used) || 0,
@@ -563,7 +693,13 @@ async function analyzeDemand(
     log(
       `#${demand.id} 自动分析输出不合规（exit=${result.code}，分类=${category}，JSON=${parsed.hasJson}，字数=${
         parsed.markdown.length
-      }）${gaveUp ? '，已达重试上限转人工' : retryable ? `，将在 ${Math.round(retryDelay / 60000)} 分钟后第 ${retryCount + 1}/${maxRetries} 次重试` : '，等待下次同步重试'}，已释放认领，日志：${result.logFile}`
+      }）${
+        gaveUp
+          ? '，已达重试上限或触发熔断转人工'
+          : retryDelay
+            ? `，冷却 ${Math.round(retryDelay / 60000)} 分钟后重试`
+            : '，等待下次同步重试'
+      }，已释放认领，日志：${result.logFile}`
     );
     return {
       ok: false,
@@ -629,6 +765,7 @@ async function analyzeDemand(
       duration_ms: Date.now() - startedMs,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
+      ...traceFields,
       ...toReportFields(agentMeta),
       started_at: startedIso,
       finished_at: finishedIso
@@ -647,9 +784,15 @@ async function analyzeDemand(
       log: result.logFile
     };
   } catch (err) {
+    try {
+      await api.release(demand.id, `自动分析已完成但提交失败（${err.message}），已释放待重试`);
+    } catch (_err2) {
+      /* ignore */
+    }
     entry.auto = {
       status: 'failed',
       reason: `submit_failed:${err.message}`,
+      next_retry_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
       run_id: runId,
       model: usedModel,
       agent: agentMeta.agent,
@@ -673,13 +816,14 @@ async function analyzeDemand(
       duration_ms: Date.now() - startedMs,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
+      ...traceFields,
       ...toReportFields(agentMeta),
       failure_category: 'MODEL_API_ERROR',
       error_snippet: extractErrorSnippet(err.message, 30, 2048),
       started_at: startedIso,
       finished_at: new Date().toISOString()
     });
-    log(`#${demand.id} 提交失败：${err.message}`);
+    log(`#${demand.id} 提交失败（已释放锁）：${err.message}`);
     return { ok: false, reason: 'submit_failed', run_id: runId, error: err.message };
   }
 }
@@ -693,5 +837,6 @@ module.exports = {
   runAgent,
   killAgentProcesses,
   downloadDemandAssets,
-  renderAssets
+  renderAssets,
+  fetchKnowledgeWorkingSet
 };

@@ -19,7 +19,9 @@ const DEFAULT_PROTECTED_PATHS = [
   '**/*.key',
   '**/*.p12',
   '.github/workflows/**',
-  '**/.github/workflows/**'
+  '**/.github/workflows/**',
+  '.gitlab-ci.yml',
+  '**/.gitlab-ci.yml'
 ];
 
 const DEFAULT_POLICY = {

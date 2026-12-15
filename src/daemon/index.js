@@ -325,24 +325,69 @@ function createProfileWorker(cfg, semaphore) {
   const handleTaskDispatch = async (payload) => {
     const demandId = payload && payload.demand_id;
     if (!demandId) return;
-    log(`[sse] 收到 task_dispatch：#${demandId}（${payload.event || payload.ai_stage || '-'}）`);
+    const evName = String((payload && payload.event) || '');
+    log(`[sse] 收到 task_dispatch：#${demandId}（${evName || payload.ai_stage || '-'}）`);
     try {
-      const out = await dispatchDemand(api, cfg, state, demandId, { source: 'sse', force: true });
+      // 多 Agent 协同事件处理（@mention / 子任务拆分 / 子任务汇聚 / CI 自愈 / 知识蒸馏）
+      if (evName === 'demand.agent_mention' && payload.mention) {
+        const m = payload.mention;
+        sendAlert(cfg, {
+          level: 'info',
+          title: `#${demandId} 收到 @${m.target_role || 'agent'} 会诊请求`,
+          message: `[${m.mention_type || 'consult'}] ${m.from_agent_name || '协作Agent'}：${String(m.message || '').slice(0, 140)}`,
+          demand_id: Number(demandId),
+          key: `mention:${demandId}:${m.mentioned_at || Date.now()}`
+        });
+      } else if (evName === 'demand.subtasks_converged') {
+        sendAlert(cfg, {
+          level: 'info',
+          title: `#${demandId} 并行子任务已全部汇聚完成`,
+          message: `共 ${payload.subtask_count || ''} 条子任务已交付，父需求可继续合并与蒸馏`,
+          demand_id: Number(demandId),
+          key: `converged:${demandId}`
+        });
+      } else if (evName === 'demand.ready_for_distill') {
+        sendAlert(cfg, {
+          level: 'info',
+          title: `#${demandId} MR 已合入主干，待知识蒸馏`,
+          message: '请通过 wepivot_knowledge(action=distill) 沉淀可复用经验并同步项目文档库',
+          demand_id: Number(demandId),
+          key: `distill:${demandId}`
+        });
+      }
+
+      const out = await dispatchDemand(api, cfg, state, demandId, { source: evName || 'sse', force: true });
       const entry = state.queue[String(demandId)];
       if (entry && out.stage === 'analysis' && entry.auto && entry.auto.status === 'submitted') {
         entry.auto = undefined;
         entry.acked = false;
       }
-      if (entry && out.stage === 'implementation' && entry.impl && entry.impl.status === 'completed') {
+      const needsReImpl =
+        evName === 'demand.ci_failed' ||
+        evName === 'demand.review_rejected' ||
+        evName === 'demand.subtask_spawned' ||
+        evName === 'demand.lease_reaped';
+      if (entry && (out.stage === 'implementation' || needsReImpl) && entry.impl && ['completed', 'failed'].includes(entry.impl.status)) {
         entry.impl = undefined;
         entry.acked = false;
       }
       saveState(cfg.name, state);
       if (!out.skipped) {
         if (out.stage === 'analysis') scheduleAuto(demandId, out.file);
-        if (out.stage === 'implementation') scheduleImplement(demandId, out.file);
+        if (out.stage === 'implementation' || needsReImpl) scheduleImplement(demandId, out.file);
       }
     } catch (err) {
+      if (err && err.status === 429) {
+        log(`[sse] #${demandId} 触发平台预算/熔断保护（429），已转人工：${err.message}`);
+        sendAlert(cfg, {
+          level: 'error',
+          title: `#${demandId} 已触发平台安全熔断（429）`,
+          message: err.message,
+          demand_id: Number(demandId),
+          key: `circuit_breaker:${demandId}`
+        });
+        return;
+      }
       log(`[sse] 分发 #${demandId} 失败：${err.message}`);
     }
   };

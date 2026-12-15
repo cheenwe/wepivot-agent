@@ -22,6 +22,19 @@ const AI_STAGE_LABELS = {
   completed: '已实施'
 };
 
+const PIPELINE_STAGE_LABELS = {
+  spec: '需求规格化',
+  feasibility: '可行性评估',
+  repo_match: '仓库定位',
+  plan: '方案规划',
+  coding: '编码实施',
+  review: '代码评审',
+  ci: 'CI 验证',
+  distill: '知识蒸馏',
+  done: '已完成',
+  handed_to_human: '已转人工'
+};
+
 const EDITOR_APPS = {
   antigravity: 'Antigravity',
   agy: 'Antigravity',
@@ -67,12 +80,17 @@ function stageKeyOf(demand) {
   const stage = String((demand && demand.ai_stage) || '');
   if (['pending_analysis', 'rejected'].includes(stage)) return 'analysis';
   if (stage === 'approved') return 'implementation';
+  const pipeline = String((demand && demand.pipeline_stage) || '');
+  if (['spec', 'feasibility', 'repo_match', 'plan'].includes(pipeline)) return 'analysis';
+  if (['coding', 'review', 'ci'].includes(pipeline)) return 'implementation';
   return '';
 }
 
 function fingerprintOf(demand) {
   return JSON.stringify([
     demand.ai_stage,
+    demand.pipeline_stage || '',
+    demand.trace_id || '',
     demand.status,
     demand.updated_at,
     (demand.ai_approval_note || '').length,
@@ -80,8 +98,34 @@ function fingerprintOf(demand) {
     (demand.image_urls || []).length,
     (demand.ai_analysis_markdown || '').length,
     (demand.ai_implementation_summary || '').length,
-    (demand.events || []).length
+    (demand.events || []).length,
+    (demand.corrections || []).length,
+    (demand.found_not_touched || []).length
   ]);
+}
+
+function formatCorrections(demand, limit = 8) {
+  const parts = [];
+  const corrections = Array.isArray(demand && demand.corrections) ? demand.corrections : [];
+  if (corrections.length) {
+    const rows = corrections.slice(-limit).map((c, idx) => {
+      if (typeof c === 'string') return `${idx + 1}. ${c}`;
+      const tag = [c.stage || c.source || 'feedback', c.round ? `第${c.round}轮` : ''].filter(Boolean).join(' / ');
+      const msg = c.summary || c.reason || c.message || c.details || JSON.stringify(c);
+      const time = c.created_at ? ` (${String(c.created_at).replace('T', ' ').slice(0, 16)})` : '';
+      return `${idx + 1}. [${tag}]${time} ${String(msg).trim()}`;
+    });
+    parts.push(rows.join('\n'));
+  }
+  const fnt = Array.isArray(demand && demand.found_not_touched) ? demand.found_not_touched : [];
+  if (fnt.length) {
+    const fntRows = fnt.slice(0, 10).map((item) => {
+      if (typeof item === 'string') return `- ${item}`;
+      return `- \`${item.file || item.path || '-'}\`：${item.note || item.reason || item.summary || ''}`;
+    });
+    parts.push('### 发现但未改动（Found-Not-Touched）\n' + fntRows.join('\n'));
+  }
+  return parts.join('\n\n');
 }
 
 function formatPriorChanges(demand) {
@@ -150,7 +194,11 @@ function renderCard(demand, stageKey, cfg) {
   lines.push('');
   lines.push(`- 需求ID：${demand.id}`);
   lines.push(`- 连接：${cfg.name}${cfg.label && cfg.label !== cfg.name ? `（${cfg.label}）` : ''}`);
-  lines.push(`- 当前阶段：${stageLabel}（ai_stage=${demand.ai_stage || '-'}，status=${demand.status || '-'}）`);
+  const pipelineInfo = demand.pipeline_stage
+    ? `，pipeline_stage=${demand.pipeline_stage}（${PIPELINE_STAGE_LABELS[demand.pipeline_stage] || demand.pipeline_stage}）`
+    : '';
+  lines.push(`- 当前阶段：${stageLabel}（ai_stage=${demand.ai_stage || '-'}${pipelineInfo}，status=${demand.status || '-'}）`);
+  if (demand.trace_id) lines.push(`- Trace ID：${demand.trace_id}`);
   lines.push(`- 项目：${cfg.project_uuid || '-'}`);
   lines.push(`- 预估工时：${demand.ai_estimated_hours ?? demand.estimated_hours ?? '-'}`);
   lines.push(`- 更新时间：${demand.updated_at || '-'}`);
@@ -164,6 +212,10 @@ function renderCard(demand, stageKey, cfg) {
   }
   if (demand.ai_approval_note) {
     lines.push('', '## 人工审批/退回与补充意见', '', String(demand.ai_approval_note).trim());
+  }
+  const correctionsText = formatCorrections(demand);
+  if (correctionsText) {
+    lines.push('', '## CI / Review 纠偏记录（本轮优先修复）', '', correctionsText);
   }
   const priorChanges = formatPriorChanges(demand);
   if (priorChanges) {
@@ -318,11 +370,13 @@ async function dispatchDemand(api, cfg, state, demandId, { force = false, source
 module.exports = {
   STAGE_LABELS,
   AI_STAGE_LABELS,
+  PIPELINE_STAGE_LABELS,
   STAGE_ACTIONS,
   stageKeyOf,
   fingerprintOf,
   formatPriorChanges,
   formatRecentComments,
+  formatCorrections,
   renderCard,
   dispatchDemand,
   queueDir
