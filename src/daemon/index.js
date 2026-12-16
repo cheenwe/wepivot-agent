@@ -517,7 +517,7 @@ function createProfileWorker(cfg, semaphore) {
         evName === 'demand.review_rejected' ||
         evName === 'demand.subtask_spawned' ||
         evName === 'demand.lease_reaped';
-      if (entry && (out.stage === 'implementation' || needsReImpl) && entry.impl && ['completed', 'failed'].includes(entry.impl.status)) {
+      if (entry && (out.stage === 'implementation' || needsReImpl) && entry.impl && ['completed', 'failed', 'skipped'].includes(entry.impl.status)) {
         entry.impl = undefined;
         entry.acked = false;
       }
