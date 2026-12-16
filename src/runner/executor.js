@@ -225,35 +225,127 @@ function parseAgyStructuredOutput(rawOutput) {
   };
 }
 
-/** 将 agy stream-json 单行压缩为可读的实时监控终端日志，避免原样刷屏大段 JSON */
-function formatLiveLogLine(line, isAgy) {
+/**
+ * 解析 cursor-agent --output-format stream-json 输出：
+ * - 提取最终 result 文本（兜底取最后一条 assistant 文本），保障下游 Markdown + JSON 契约校验无干扰
+ * - 提取精确 usage（inputTokens / outputTokens，estimated: false）
+ */
+function parseCursorStreamOutput(rawOutput) {
+  const text = String(rawOutput || '').trim();
+  if (!text) return { matched: false };
+
+  let resultText = '';
+  let lastAssistantText = '';
+  let usage = null;
+  let matched = false;
+
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) continue;
+    let ev;
+    try {
+      ev = JSON.parse(trimmed);
+    } catch (_err) {
+      continue;
+    }
+    if (!ev || typeof ev !== 'object' || !ev.type) continue;
+    matched = true;
+
+    if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
+      const partText = ev.message.content
+        .filter((c) => c && c.type === 'text' && c.text)
+        .map((c) => c.text)
+        .join('');
+      if (partText && !ev.timestamp_ms) {
+        lastAssistantText = partText;
+      } else if (partText && !lastAssistantText) {
+        lastAssistantText += partText;
+      }
+    }
+
+    if (ev.type === 'result') {
+      if (typeof ev.result === 'string' && ev.result.trim()) {
+        resultText = ev.result;
+      }
+      if (ev.usage && typeof ev.usage === 'object') {
+        const input = Number(ev.usage.inputTokens || ev.usage.input_tokens || 0);
+        const output = Number(ev.usage.outputTokens || ev.usage.output_tokens || 0);
+        if (input > 0 || output > 0) {
+          usage = { input_tokens: input, output_tokens: output, estimated: false };
+        }
+      }
+    }
+  }
+
+  if (!matched) return { matched: false };
+  return {
+    matched: true,
+    responseText: resultText || lastAssistantText || '',
+    usage
+  };
+}
+
+/** 将 agy / cursor stream-json 单行压缩为可读的实时监控终端日志，避免原样刷屏大段 JSON */
+function formatLiveLogLine(line, opts = {}) {
+  const isAgy = typeof opts === 'boolean' ? opts : Boolean(opts && opts.isAgy);
+  const isCursorStream = typeof opts === 'object' && Boolean(opts && opts.isCursorStream);
   const trimmed = String(line || '').trim();
   if (!trimmed) return '';
-  if (isAgy && trimmed.startsWith('{') && trimmed.endsWith('}')) {
+  if ((isAgy || isCursorStream) && trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
       const ev = JSON.parse(trimmed);
-      if (ev.event === 'init') {
-        const mode = (ev.init && ev.init.permission_mode) || '';
-        return `[agy] 会话初始化完成${mode ? ` (mode=${mode})` : ''}`;
-      }
-      if (ev.event === 'step_update' && ev.step_update) {
-        const su = ev.step_update;
-        if (su.step_type === 'agent_response') {
-          if (su.state === 'DONE') {
-            const sec = su.duration_seconds ? `${Number(su.duration_seconds).toFixed(1)}s` : '';
-            const tok = su.usage && su.usage.total_tokens ? `${su.usage.total_tokens} tok` : '';
-            return `[agy] 步骤 #${su.step_index} 回复完成${sec || tok ? ` (${[sec, tok].filter(Boolean).join(', ')})` : ''}`;
-          }
-          const snippet = String(su.text_delta || '').replace(/\s+/g, ' ').trim();
-          return snippet ? `[agy] ${snippet.slice(0, 200)}` : '';
+      if (isAgy) {
+        if (ev.event === 'init') {
+          const mode = (ev.init && ev.init.permission_mode) || '';
+          return `[agy] 会话初始化完成${mode ? ` (mode=${mode})` : ''}`;
         }
-        return `[agy] 步骤 #${su.step_index} ${su.step_type || 'step'} [${su.state || ''}]`;
+        if (ev.event === 'step_update' && ev.step_update) {
+          const su = ev.step_update;
+          if (su.step_type === 'agent_response') {
+            if (su.state === 'DONE') {
+              const sec = su.duration_seconds ? `${Number(su.duration_seconds).toFixed(1)}s` : '';
+              const tok = su.usage && su.usage.total_tokens ? `${su.usage.total_tokens} tok` : '';
+              return `[agy] 步骤 #${su.step_index} 回复完成${sec || tok ? ` (${[sec, tok].filter(Boolean).join(', ')})` : ''}`;
+            }
+            const snippet = String(su.text_delta || '').replace(/\s+/g, ' ').trim();
+            return snippet ? `[agy] ${snippet.slice(0, 200)}` : '';
+          }
+          return `[agy] 步骤 #${su.step_index} ${su.step_type || 'step'} [${su.state || ''}]`;
+        }
+        if (ev.event === 'result' && ev.result) {
+          const r = ev.result;
+          const sec = r.duration_seconds ? `${Number(r.duration_seconds).toFixed(1)}s` : '';
+          const tok = r.usage && r.usage.total_tokens ? `${r.usage.total_tokens} tok` : '';
+          return `[agy] 执行结束：${r.status || 'DONE'}${sec || tok ? ` (${[sec, tok].filter(Boolean).join(', ')})` : ''}`;
+        }
       }
-      if (ev.event === 'result' && ev.result) {
-        const r = ev.result;
-        const sec = r.duration_seconds ? `${Number(r.duration_seconds).toFixed(1)}s` : '';
-        const tok = r.usage && r.usage.total_tokens ? `${r.usage.total_tokens} tok` : '';
-        return `[agy] 执行结束：${r.status || 'DONE'}${sec || tok ? ` (${[sec, tok].filter(Boolean).join(', ')})` : ''}`;
+
+      if (isCursorStream && ev.type) {
+        if (ev.type === 'system' && ev.subtype === 'init') {
+          return `[cursor] 会话初始化完成 (model=${ev.model || 'Auto'})`;
+        }
+        if (ev.type === 'user') return '';
+        if (ev.type === 'tool_call') {
+          const toolName = (ev.tool_call && (ev.tool_call.name || Object.keys(ev.tool_call)[0])) || ev.subtype || 'tool';
+          return `[cursor] 工具调用：${toolName}`;
+        }
+        if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
+          // 末尾无 timestamp_ms 的完整消息回显不再重复输出
+          if (!ev.timestamp_ms) return '';
+          const snippet = ev.message.content
+            .filter((c) => c && c.type === 'text' && c.text)
+            .map((c) => c.text)
+            .join('')
+            .replace(/\s+/g, ' ')
+            .trim();
+          return snippet ? `[cursor] ${snippet.slice(0, 200)}` : '';
+        }
+        if (ev.type === 'result') {
+          const sec = ev.duration_ms ? `${(Number(ev.duration_ms) / 1000).toFixed(1)}s` : '';
+          const tokNum = ev.usage ? Number(ev.usage.inputTokens || 0) + Number(ev.usage.outputTokens || 0) : 0;
+          const tok = tokNum > 0 ? `${tokNum} tok` : '';
+          return `[cursor] 执行${ev.is_error ? '失败' : '完成'}${sec || tok ? ` (${[sec, tok].filter(Boolean).join(', ')})` : ''}`;
+        }
       }
     } catch (_err) {
       /* 非 JSON 行按原样返回 */
@@ -387,8 +479,23 @@ function buildSafeSpawnSpec(rawCommand, { promptFile, promptText, overrideModel,
     args.push('-');
   }
 
+  // cursor-agent 在 -p / --print 模式下默认缓冲直到结束才输出，自动开启 stream-json 实时吐出过程日志
+  let isCursorStream = false;
+  if (baseBin === 'cursor-agent' && (args.includes('-p') || args.includes('--print'))) {
+    const outFmtIdx = args.findIndex((a) => a === '--output-format' || a.startsWith('--output-format='));
+    if (outFmtIdx === -1) {
+      args.push('--output-format', 'stream-json', '--stream-partial-output');
+      isCursorStream = true;
+    } else {
+      const fmtVal = args[outFmtIdx].includes('=') ? args[outFmtIdx].split('=')[1] : args[outFmtIdx + 1];
+      if (String(fmtVal || '').trim() === 'stream-json') {
+        isCursorStream = true;
+      }
+    }
+  }
+
   const effectiveModel = String(overrideModel || detectedModel || baseBin);
-  return { bin, args, useStdin, isAgy, model: effectiveModel };
+  return { bin, args, useStdin, isAgy, isCursorStream, model: effectiveModel };
 }
 
 function buildRuntimeEnv(cfg, { demandId, promptFile, logFile, overrideModel, runId, agent } = {}) {
@@ -493,7 +600,7 @@ function executeAgentCli(cfg, {
     const flushLiveLogs = (force = false) => {
       if (typeof onLogChunk !== 'function') return;
       if (force && partialLine.trim()) {
-        const formatted = formatLiveLogLine(partialLine, spec.isAgy);
+        const formatted = formatLiveLogLine(partialLine, { isAgy: spec.isAgy, isCursorStream: spec.isCursorStream });
         if (formatted) pendingLines.push(formatted);
         partialLine = '';
       }
@@ -519,7 +626,7 @@ function executeAgentCli(cfg, {
         const parts = text.split(/\r?\n/);
         partialLine = parts.pop() || '';
         for (const line of parts) {
-          const formatted = formatLiveLogLine(line, spec.isAgy);
+          const formatted = formatLiveLogLine(line, { isAgy: spec.isAgy, isCursorStream: spec.isCursorStream });
           if (formatted) pendingLines.push(formatted);
         }
         if (pendingLines.length > 60) pendingLines = pendingLines.slice(-60);
@@ -584,7 +691,7 @@ function executeAgentCli(cfg, {
       if (logFlushTimer) clearInterval(logFlushTimer);
       if (leaseTimer) clearInterval(leaseTimer);
       if (partialLine.trim()) {
-        const formatted = formatLiveLogLine(partialLine, spec.isAgy);
+        const formatted = formatLiveLogLine(partialLine, { isAgy: spec.isAgy, isCursorStream: spec.isCursorStream });
         if (formatted) pendingLines.push(formatted);
       }
       flushLiveLogs(true);
@@ -596,10 +703,14 @@ function executeAgentCli(cfg, {
           rawOutput = '';
         }
         if (extraErr) rawOutput = `${rawOutput}\n${extraErr}`.trim();
-        const agyParsed = spec.isAgy ? parseAgyStructuredOutput(rawOutput) : { matched: false };
-        const output = agyParsed.matched && agyParsed.responseText ? agyParsed.responseText : rawOutput;
+        const structuredParsed = spec.isAgy
+          ? parseAgyStructuredOutput(rawOutput)
+          : spec.isCursorStream
+            ? parseCursorStreamOutput(rawOutput)
+            : { matched: false };
+        const output = structuredParsed.matched && structuredParsed.responseText ? structuredParsed.responseText : rawOutput;
         const durationMs = Date.now() - startedAt;
-        const usage = (agyParsed.matched && agyParsed.usage) || extractTokenUsage(rawOutput, content);
+        const usage = (structuredParsed.matched && structuredParsed.usage) || extractTokenUsage(rawOutput, content);
         const agentMeta = describeAgentWithUsage(command, rawOutput);
         try {
           if (cfg && cfg.name) {
