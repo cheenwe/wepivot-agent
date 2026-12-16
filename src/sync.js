@@ -9,6 +9,8 @@ const STAGE_GROUPS = [
   { key: 'implementation', stage: 'approved' }
 ];
 
+const PIPELINE_SYNC_STAGES = ['qa_verify', 'review', 'merge_deploy', 'distill'];
+
 /**
  * 刷新本地队列里的状态字段，避免插件显示的阶段落后于平台任务列表。
  * 只更新状态，不重新分发卡片。
@@ -40,6 +42,8 @@ async function refreshQueueStatus(api, cfg, state, { log = () => {}, limit = 30 
       entry.ai_stage = demand.ai_stage;
       entry.ai_stage_label =
         demand.ai_stage_label || AI_STAGE_LABELS[demand.ai_stage] || demand.ai_stage || '';
+      entry.pipeline_stage = demand.pipeline_stage || entry.pipeline_stage || '';
+      entry.pipeline_mode = demand.pipeline_mode || entry.pipeline_mode || 'full';
       entry.status = demand.status;
       entry.status_label = demand.status_label || '';
       entry.updated_at = demand.updated_at;
@@ -85,6 +89,33 @@ async function syncOnce(api, cfg, state, { log = () => {}, force = false } = {})
         result.failed += 1;
         log(`[sync] 分发 #${item.id} 失败：${err.message}`);
       }
+    }
+  }
+
+  // 多角色流水线阶段兜底扫描（Daemon 重启或 SSE 漏帧时自动接手 qa_verify / review / merge_deploy / distill）
+  for (const pStage of PIPELINE_SYNC_STAGES) {
+    let list = [];
+    try {
+      list = await api.listDemands({ pipeline_stage: pStage });
+    } catch (_err) {
+      continue;
+    }
+    for (const item of list) {
+      if (!item || !item.id) continue;
+      const key = String(item.id);
+      const prev = state.queue[key] || {};
+      state.queue[key] = {
+        ...prev,
+        id: item.id,
+        code: item.code || prev.code || '',
+        title: item.title || prev.title || '',
+        ai_stage: item.ai_stage || prev.ai_stage || '',
+        pipeline_stage: item.pipeline_stage || pStage,
+        pipeline_mode: item.pipeline_mode || prev.pipeline_mode || 'full',
+        status: item.status || prev.status || '',
+        updated_at: item.updated_at || prev.updated_at || '',
+        acked: false
+      };
     }
   }
 

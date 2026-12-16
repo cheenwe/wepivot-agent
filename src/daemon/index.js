@@ -7,13 +7,14 @@
 
 const { WepivotApi } = require('../api');
 const { SseClient } = require('../api/sse_client');
-const { loadGlobalConfig } = require('../config/loader');
+const { loadGlobalConfig, resolveRoleConfig } = require('../config/loader');
 const { loadState, saveState, rememberEvent, acquireLock, releaseLock } = require('../state');
 const { syncOnce } = require('../sync');
 const { dispatchDemand } = require('../tasks');
 const { ensureRules } = require('../rules');
 const { analyzeDemand, killAgentProcesses } = require('../auto');
 const { implementDemand } = require('../runner/implementer');
+const { runRoleStage } = require('../runner/stage_runner');
 const { cancelRunProcess } = require('../runner/executor');
 const { pruneOrphanWorktrees } = require('../runner/worktree');
 const { sendAlert } = require('../alerts');
@@ -82,7 +83,16 @@ function createProfileWorker(cfg, semaphore) {
   const state = loadState(cfg.name);
   const autoPending = new Set();
   const implPending = new Set();
+  const roleStagePending = new Set();
+  const roleStageCooldown = new Map();
+  const roleSkipLogged = new Set();
+  const ROLE_STAGE_COOLDOWN_MS = 60 * 1000;
   const budgetReportedToday = new Set();
+
+  const roleApiFor = (role) => {
+    const rcfg = resolveRoleConfig(cfg, role);
+    return rcfg && rcfg.token && rcfg.token !== cfg.token ? new WepivotApi({ ...cfg, token: rcfg.token }) : api;
+  };
   let lastRulesAt = 0;
   let lastSyncAt = 0;
 
@@ -160,7 +170,7 @@ function createProfileWorker(cfg, semaphore) {
             const disp = await dispatchDemand(api, cfg, state, demandId, { source: 'retry', force: true });
             resolvedCard = disp.file || (state.queue[key] && state.queue[key].card);
           }
-          const out = await analyzeDemand(api, cfg, state, demand, {
+          const out = await analyzeDemand(roleApiFor('analyst'), cfg, state, demand, {
             cardFile: resolvedCard,
             log,
             overrideModel,
@@ -229,7 +239,7 @@ function createProfileWorker(cfg, semaphore) {
             const disp = await dispatchDemand(api, cfg, state, demandId, { source: 'retry', force: true });
             resolvedCard = disp.file || (state.queue[key] && state.queue[key].card);
           }
-          const out = await implementDemand(api, cfg, state, demand, {
+          const out = await implementDemand(roleApiFor('coder'), cfg, state, demand, {
             cardFile: resolvedCard,
             log,
             overrideModel,
@@ -270,8 +280,96 @@ function createProfileWorker(cfg, semaphore) {
       });
   };
 
+  const scheduleRoleStage = (demandId, { stage, role, mention = null, overrideModel = '', force = false } = {}) => {
+    const key = `${demandId}:${role}:${stage}`;
+    const roleCfg = resolveRoleConfig(cfg, role);
+    if (!roleCfg || !roleCfg.enabled || !roleCfg.command) {
+      if (!roleSkipLogged.has(key)) {
+        roleSkipLogged.add(key);
+        log(`#${demandId} [${role}/${stage}] 未启用自动 CLI，已跳过自动调度`);
+      }
+      return false;
+    }
+    roleSkipLogged.delete(key);
+    if (roleStagePending.has(key)) return true;
+    if (!force) {
+      const cooldownUntil = roleStageCooldown.get(key) || 0;
+      if (Date.now() < cooldownUntil) return true;
+    } else {
+      roleStageCooldown.delete(key);
+    }
+    roleStagePending.add(key);
+    semaphore
+      .run(async () => {
+        try {
+          if (!(await checkBudgetOrTrip(demandId, stage))) return;
+          const out = await runRoleStage(cfg, demandId, { stage, role, mention, log, overrideModel });
+          if (out && out.ok) {
+            const entry = state.queue && state.queue[String(demandId)];
+            const nextDemand = out.result && out.result.demand;
+            if (entry) {
+              if (nextDemand && nextDemand.pipeline_stage) {
+                entry.pipeline_stage = nextDemand.pipeline_stage;
+                if (nextDemand.ai_stage) entry.ai_stage = nextDemand.ai_stage;
+              } else if (stage === 'distill') {
+                entry.pipeline_stage = 'done';
+              }
+              saveState(cfg.name, state);
+            }
+            roleStageCooldown.set(key, Date.now() + ROLE_STAGE_COOLDOWN_MS);
+            log(`#${demandId} [${role}/${stage}] 多角色阶段执行完成`);
+          } else if (out && out.skipped) {
+            roleStageCooldown.set(key, Date.now() + ROLE_STAGE_COOLDOWN_MS);
+          } else if (out) {
+            roleStageCooldown.set(key, Date.now() + Math.floor(ROLE_STAGE_COOLDOWN_MS / 2));
+            log(`#${demandId} [${role}/${stage}] 执行失败（${out.failure_category || out.error || 'unknown'}）`);
+            sendAlert(cfg, {
+              level: 'warning',
+              title: `#${demandId} [${role}] ${stage} 阶段执行失败`,
+              message: String(out.error || out.failure_category || '').slice(0, 180),
+              demand_id: Number(demandId),
+              key: `role_stage_fail:${demandId}:${role}:${stage}`
+            });
+          }
+        } catch (err) {
+          roleStageCooldown.set(key, Date.now() + Math.floor(ROLE_STAGE_COOLDOWN_MS / 2));
+          log(`#${demandId} [${role}/${stage}] 调度异常：${err.message}`);
+        } finally {
+          roleStagePending.delete(key);
+        }
+      })
+      .catch((err) => {
+        roleStagePending.delete(key);
+        log(`#${demandId} [${role}/${stage}] 加入队列失败：${err.message}`);
+      });
+    return true;
+  };
+
   const scheduleQueued = () => {
     for (const [id, entry] of Object.entries(state.queue || {})) {
+      if (!entry) continue;
+      const pStage = String(entry.pipeline_stage || '');
+      // 多角色流水线阶段兜底调度（Daemon 重启或 SSE 漏帧时自动续跑）
+      if (pStage === 'qa_verify') {
+        scheduleRoleStage(id, { stage: 'qa_verify', role: 'qa' });
+        continue;
+      }
+      if (pStage === 'review') {
+        scheduleRoleStage(id, { stage: 'review', role: 'reviewer' });
+        continue;
+      }
+      if (pStage === 'merge_deploy') {
+        const releaserCfg = resolveRoleConfig(cfg, 'releaser');
+        if (releaserCfg.enabled && releaserCfg.auto_confirm && releaserCfg.command) {
+          scheduleRoleStage(id, { stage: 'merge_deploy', role: 'releaser' });
+        }
+        continue;
+      }
+      if (pStage === 'distill') {
+        scheduleRoleStage(id, { stage: 'distill', role: 'analyst' });
+        continue;
+      }
+
       const st = entryStage(entry);
       if (st === 'analysis') {
         // 人工退回 / 手机端待验证补充重新进入分析：清理上一轮 submitted / acked 状态以触发二轮分析
@@ -328,7 +426,61 @@ function createProfileWorker(cfg, semaphore) {
     const evName = String((payload && payload.event) || '');
     log(`[sse] 收到 task_dispatch：#${demandId}（${evName || payload.ai_stage || '-'}）`);
     try {
-      // 多 Agent 协同事件处理（@mention / 子任务拆分 / 子任务汇聚 / CI 自愈 / 知识蒸馏）
+      // 多 Agent 五岗位协同事件自动路由（QA 功能校验 / 独立复核 / 发版确认 / 知识蒸馏 / @会诊）
+      if (evName === 'demand.qa_verify') {
+        const launched = scheduleRoleStage(demandId, { stage: 'qa_verify', role: 'qa', force: true });
+        if (!launched) {
+          sendAlert(cfg, {
+            level: 'info',
+            title: `#${demandId} 已进入功能校验（qa_verify）`,
+            message: '请在 Cursor / QA Agent 中认领并完成验收',
+            demand_id: Number(demandId),
+            key: `qa_verify:${demandId}`
+          });
+        }
+        return;
+      }
+      if (evName === 'demand.review') {
+        const launched = scheduleRoleStage(demandId, { stage: 'review', role: 'reviewer', force: true });
+        if (!launched) {
+          sendAlert(cfg, {
+            level: 'info',
+            title: `#${demandId} 已进入独立复核（review）`,
+            message: '请在 Gemini / Reviewer Agent 中认领并完成复核',
+            demand_id: Number(demandId),
+            key: `review:${demandId}`
+          });
+        }
+        return;
+      }
+      if (evName === 'demand.merge_deploy') {
+        const releaserCfg = resolveRoleConfig(cfg, 'releaser');
+        if (releaserCfg.enabled && releaserCfg.auto_confirm && releaserCfg.command) {
+          scheduleRoleStage(demandId, { stage: 'merge_deploy', role: 'releaser', force: true });
+        } else {
+          sendAlert(cfg, {
+            level: 'info',
+            title: `#${demandId} 已通过 QA 与复核，等待 Trae / 监控台确认发版`,
+            message: '可在 Trae MCP 调用 wepivot_submit_stage(stage=release) 或在监控台一键确认发版',
+            demand_id: Number(demandId),
+            key: `merge_deploy:${demandId}`
+          });
+        }
+        return;
+      }
+      if (evName === 'demand.ready_for_distill') {
+        const launched = scheduleRoleStage(demandId, { stage: 'distill', role: 'analyst', force: true });
+        if (!launched) {
+          sendAlert(cfg, {
+            level: 'info',
+            title: `#${demandId} 已发版，待知识蒸馏`,
+            message: '请通过 wepivot_knowledge(action=distill) 沉淀可复用经验至知识库',
+            demand_id: Number(demandId),
+            key: `distill:${demandId}`
+          });
+        }
+        return;
+      }
       if (evName === 'demand.agent_mention' && payload.mention) {
         const m = payload.mention;
         sendAlert(cfg, {
@@ -338,21 +490,18 @@ function createProfileWorker(cfg, semaphore) {
           demand_id: Number(demandId),
           key: `mention:${demandId}:${m.mentioned_at || Date.now()}`
         });
-      } else if (evName === 'demand.subtasks_converged') {
+        if (m.target_role) {
+          scheduleRoleStage(demandId, { stage: 'mention', role: m.target_role, mention: m });
+        }
+        return;
+      }
+      if (evName === 'demand.subtasks_converged') {
         sendAlert(cfg, {
           level: 'info',
           title: `#${demandId} 并行子任务已全部汇聚完成`,
           message: `共 ${payload.subtask_count || ''} 条子任务已交付，父需求可继续合并与蒸馏`,
           demand_id: Number(demandId),
           key: `converged:${demandId}`
-        });
-      } else if (evName === 'demand.ready_for_distill') {
-        sendAlert(cfg, {
-          level: 'info',
-          title: `#${demandId} MR 已合入主干，待知识蒸馏`,
-          message: '请通过 wepivot_knowledge(action=distill) 沉淀可复用经验并同步项目文档库',
-          demand_id: Number(demandId),
-          key: `distill:${demandId}`
         });
       }
 
@@ -363,6 +512,7 @@ function createProfileWorker(cfg, semaphore) {
         entry.acked = false;
       }
       const needsReImpl =
+        evName === 'demand.qa_rejected' ||
         evName === 'demand.ci_failed' ||
         evName === 'demand.review_rejected' ||
         evName === 'demand.subtask_spawned' ||

@@ -23,12 +23,16 @@ const AI_STAGE_LABELS = {
 };
 
 const PIPELINE_STAGE_LABELS = {
+  intake: '需求接入',
+  spec_review: '需求评审',
   spec: '需求规格化',
   feasibility: '可行性评估',
   repo_match: '仓库定位',
   plan: '方案规划',
   coding: '编码实施',
+  qa_verify: '功能校验',
   review: '代码评审',
+  merge_deploy: '合并部署',
   ci: 'CI 验证',
   distill: '知识蒸馏',
   done: '已完成',
@@ -81,8 +85,8 @@ function stageKeyOf(demand) {
   if (['pending_analysis', 'rejected'].includes(stage)) return 'analysis';
   if (stage === 'approved') return 'implementation';
   const pipeline = String((demand && demand.pipeline_stage) || '');
-  if (['spec', 'feasibility', 'repo_match', 'plan'].includes(pipeline)) return 'analysis';
-  if (['coding', 'review', 'ci'].includes(pipeline)) return 'implementation';
+  if (['intake', 'spec_review', 'spec', 'feasibility', 'repo_match', 'plan'].includes(pipeline)) return 'analysis';
+  if (['coding', 'qa_verify', 'review', 'merge_deploy', 'ci'].includes(pipeline)) return 'implementation';
   return '';
 }
 
@@ -336,6 +340,8 @@ async function dispatchDemand(api, cfg, state, demandId, { force = false, source
     stage: stageKey,
     ai_stage: demand.ai_stage,
     ai_stage_label: demand.ai_stage_label || AI_STAGE_LABELS[demand.ai_stage] || demand.ai_stage || '',
+    pipeline_stage: demand.pipeline_stage || '',
+    pipeline_mode: demand.pipeline_mode || 'full',
     status: demand.status,
     status_label: demand.status_label || '',
     fingerprint,

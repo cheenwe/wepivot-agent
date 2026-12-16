@@ -1,0 +1,391 @@
+// 通用多角色阶段执行器（StageRunner）：
+// - 支持 qa_verify（QA 功能校验）、review（独立安全/架构复核）、merge_deploy（发版确认）、distill（知识蒸馏）、mention（@会诊）
+// - 每个角色使用独立的 AgentToken（防自审 & 最小权限），共享同一需求专属 git worktree（feat/wepivot-<id>）
+// - 复用 executeAgentCli：spawn 直连、实时日志流上报（runs/:run_id/logs）、租约心跳续租、结构化 JSON 解析与提交
+'use strict';
+
+const fs = require('fs');
+const { WepivotApi } = require('../api');
+const { resolveRoleConfig } = require('../config/loader');
+const { executeAgentCli, runtimePromptPath, wrapUntrustedDemand, extractErrorSnippet, classifyFailure } = require('./executor');
+const { createWorktreeSandbox } = require('./worktree');
+const { describeAgent, toReportFields } = require('./agent_identity');
+const { getNodeId, generateRunId } = require('../daemon/scheduler');
+const { formatCorrections } = require('../tasks');
+
+/** 从 CLI 输出中提取最后一个 JSON 代码块或裸 JSON 对象 */
+function parseStructuredJson(output) {
+  const text = String(output || '').trim();
+  if (!text) return null;
+
+  const fenced = Array.from(text.matchAll(/```json\s*([\s\S]*?)```/gi));
+  for (let i = fenced.length - 1; i >= 0; i -= 1) {
+    try {
+      const parsed = JSON.parse(fenced[i][1].trim());
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch (_err) {
+      /* continue */
+    }
+  }
+
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(text.slice(firstBrace, lastBrace + 1));
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch (_err) {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+function buildRolePrompt({ stage, role, demand, injectedKnowledge, diffArtifacts, mention }) {
+  const untrusted = wrapUntrustedDemand(
+    `标题：${demand.title || ''}\n\n描述：\n${demand.content || ''}`,
+    'demand'
+  );
+  const planMd = String(demand.ai_analysis_markdown || '').trim();
+  const changes = Array.isArray(demand.ai_proposed_changes) ? demand.ai_proposed_changes : [];
+  const correctionsText = formatCorrections(demand);
+  const knowledgeList = Array.isArray(injectedKnowledge && injectedKnowledge.items)
+    ? injectedKnowledge.items
+    : Array.isArray(injectedKnowledge)
+      ? injectedKnowledge
+      : [];
+
+  const commonHeader = [
+    `# WePivot 多 Agent 协同任务（角色：${role} / 阶段：${stage}）`,
+    '',
+    `- 需求编号：${demand.code || `#${demand.id}`}（ID: ${demand.id}）`,
+    `- 流水线模式：${demand.pipeline_mode || 'full'}`,
+    `- 当前分支：${(demand.gitlab && demand.gitlab.branch) || demand.gitlab_branch || `feat/wepivot-${demand.id}`}`,
+    '',
+    untrusted.guardNote,
+    untrusted.wrapped,
+    ''
+  ];
+
+  if (planMd) {
+    commonHeader.push('## 已批准实施方案', '', planMd.slice(0, 6000), '');
+  }
+  if (changes.length) {
+    commonHeader.push('## 拟改造清单');
+    changes.forEach((c) => commonHeader.push(`- \`${c.target || '-'}\` (${c.action || 'modify'}): ${c.summary || ''}`));
+    commonHeader.push('');
+  }
+  if (correctionsText) {
+    commonHeader.push('## 历史纠偏与打回记录', '', correctionsText, '');
+  }
+  if (knowledgeList.length) {
+    commonHeader.push('## 平台强注入组织知识');
+    knowledgeList.slice(0, 8).forEach((k) => {
+      commonHeader.push(`- **${k.title || k.category || '经验'}**：${String(k.summary || k.content_markdown || '').slice(0, 300)}`);
+    });
+    commonHeader.push('');
+  }
+  if (diffArtifacts && (diffArtifacts.diff_stat || diffArtifacts.diff_patch)) {
+    commonHeader.push(
+      '## 当前分支代码变更（Git Diff）',
+      '```diff',
+      (diffArtifacts.diff_stat ? `${diffArtifacts.diff_stat}\n\n` : '') + String(diffArtifacts.diff_patch || '').slice(0, 20000),
+      '```',
+      ''
+    );
+  }
+
+  if (stage === 'qa_verify') {
+    commonHeader.push(
+      '## 你的唯一职责（QA 功能校验）',
+      '1. 严格对照「已批准实施方案」与「拟改造清单」，验证全部功能点是否实现完整，并在当前工作区真实运行相关语法检查或单元测试。',
+      '2. 只关注功能完整性、边界条件与测试通过情况；禁止对代码风格吹毛求疵。',
+      '3. 在回答末尾**必须**输出一个合法的 ```json 代码块，格式如下：',
+      '```json',
+      '{',
+      '  "decision": "passed 或 rejected",',
+      '  "summary": "一句话验收结论",',
+      '  "test_summary": "执行的测试命令与结果摘要",',
+      '  "checklist": [{"item": "验收项", "passed": true}],',
+      '  "issues": [{"file": "路径", "detail": "具体缺失或失败说明"}]',
+      '}',
+      '```'
+    );
+  } else if (stage === 'review') {
+    commonHeader.push(
+      '## 你的唯一职责（独立安全与架构复核）',
+      '1. 遵循「改善即批准（improve-to-approve）」原则：仅在存在安全红线问题、架构硬伤或阻塞性 Bug 时打回；非阻塞优化项写入 suggestions 并放行。',
+      '2. 逐项核对 6 项安全红线：`uid_from_session`, `auth_middleware`, `sql_parameterized`, `no_hardcoded_secrets`, `input_boundary_validated`, `resource_ownership_checked`。',
+      '3. 在回答末尾**必须**输出一个合法的 ```json 代码块，格式如下：',
+      '```json',
+      '{',
+      '  "security_checks": {',
+      '    "uid_from_session": true,',
+      '    "auth_middleware": true,',
+      '    "sql_parameterized": true,',
+      '    "no_hardcoded_secrets": true,',
+      '    "input_boundary_validated": true,',
+      '    "resource_ownership_checked": true',
+      '  },',
+      '  "blocking_issues": [{"file": "路径", "summary": "阻塞问题描述"}],',
+      '  "suggestions": ["非阻塞改进建议"]',
+      '}',
+      '```'
+    );
+  } else if (stage === 'merge_deploy') {
+    commonHeader.push(
+      '## 你的唯一职责（发版最终核验与确认）',
+      '1. 核对 QA 验收结果、独立 Review 结论与 CI 状态均已通过，整理简明发版说明与回滚预案。',
+      '2. 在回答末尾**必须**输出一个合法的 ```json 代码块，格式如下：',
+      '```json',
+      '{',
+      '  "decision": "confirmed 或 rejected",',
+      '  "release_note": "发版变更摘要与回滚建议",',
+      '  "deploy_url": ""',
+      '}',
+      '```'
+    );
+  } else if (stage === 'distill') {
+    commonHeader.push(
+      '## 你的唯一职责（交付后知识蒸馏）',
+      '1. 提炼本次需求交付过程中最值得团队复用的 1 条工程经验、避坑点或架构约定。',
+      '2. 在回答末尾**必须**输出一个合法的 ```json 代码块，格式如下：',
+      '```json',
+      '{',
+      '  "title": "简明知识标题",',
+      '  "category": "pitfall 或 pattern 或 architecture 或 convention",',
+      '  "scope_level": "engineering",',
+      '  "knowledge_dim": "experience",',
+      '  "summary": "一句话核心结论",',
+      '  "content_markdown": "详细背景、根因、正确做法与验证方式",',
+      '  "confidence": 0.85',
+      '}',
+      '```'
+    );
+  } else if (mention) {
+    commonHeader.push(
+      '## 协作 @会诊请求',
+      `- 发起方：${mention.from_agent_name || '协作Agent'}`,
+      `- 类型：${mention.mention_type || 'consult'}`,
+      `- 消息：${mention.message || ''}`,
+      '',
+      '请基于当前代码库给出简明、可执行的回复，并在末尾输出 ```json {"reply": "你的回复内容"} ```。'
+    );
+  }
+
+  return commonHeader.join('\n');
+}
+
+/**
+ * 执行单个多角色流水线阶段（qa_verify / review / merge_deploy / distill / mention）
+ */
+async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = () => {}, overrideModel = '' } = {}) {
+  const roleCfg = resolveRoleConfig(cfg, role);
+  if (!roleCfg || !roleCfg.enabled || !roleCfg.command) {
+    return { skipped: true, reason: `role_not_enabled:${role}` };
+  }
+
+  const roleApi = new WepivotApi({ ...cfg, token: roleCfg.token || cfg.token });
+  const runId = generateRunId();
+  const startedAtIso = new Date().toISOString();
+  const agentMeta = describeAgent(roleCfg.command);
+  const modelName = overrideModel || roleCfg.model || agentMeta.agent || 'default';
+
+  let demand = null;
+  let injectedKnowledge = null;
+
+  // 1. 认领阶段租约（distill 与 mention 不强制抢占主阶段锁）
+  if (['qa_verify', 'review', 'merge_deploy'].includes(stage)) {
+    try {
+      const claimed = await roleApi.claimStage(demandId, {
+        stage,
+        agent_role: role,
+        agent_name: `${cfg.label || cfg.name}:${role}`,
+        lock_minutes: Math.max(15, Math.ceil((roleCfg.timeout_minutes || 15) * 1.5))
+      });
+      demand = (claimed && claimed.demand) || (await roleApi.getDemand(demandId));
+      injectedKnowledge = claimed && claimed.injected_knowledge;
+    } catch (err) {
+      if (err && (err.status === 409 || err.status === 403 || err.status === 429)) {
+        log(`#${demandId} [${role}/${stage}] 认领跳过（HTTP ${err.status}）：${err.message}`);
+        return { skipped: true, status: err.status, reason: err.message };
+      }
+      throw err;
+    }
+  } else {
+    demand = await roleApi.getDemand(demandId);
+  }
+
+  if (!demand) return { skipped: true, reason: 'demand_not_found' };
+
+  // 2. 上报 AgentRun 启动
+  try {
+    await roleApi.reportRun({
+      run_id: runId,
+      project_uuid: cfg.project_uuid || demand.project_uuid || '',
+      demand_id: Number(demandId),
+      node_id: getNodeId(),
+      stage,
+      agent_role: role,
+      status: 'running',
+      attempt: 1,
+      model: modelName,
+      ...toReportFields({ ...agentMeta, agent: roleCfg.agent || agentMeta.agent }),
+      started_at: startedAtIso
+    });
+  } catch (_err) {
+    /* ignore */
+  }
+
+  // 3. 复用需求专属 worktree，采集 diff 供 QA / Review / Release 检视
+  let sandbox = null;
+  let workDir = cfg.workspace || process.cwd();
+  let diffArtifacts = { diff_stat: '', diff_patch: '', added_lines: 0, deleted_lines: 0 };
+
+  try {
+    if (cfg.workspace && ['qa_verify', 'review', 'merge_deploy', 'distill'].includes(stage)) {
+      sandbox = createWorktreeSandbox({
+        profile: cfg.name,
+        demandId,
+        workspace: cfg.workspace,
+        baseBranch: (cfg.auto_implementation && cfg.auto_implementation.base_branch) || cfg.base_branch || '',
+        preserveExistingBranch: true,
+        worktreeLinks: (cfg.auto_implementation && cfg.auto_implementation.worktree_links) || [],
+        log
+      });
+      if (sandbox && sandbox.enabled) {
+        workDir = sandbox.sandboxDir;
+        diffArtifacts = sandbox.collectDiff();
+      }
+    }
+
+    // 4. 组装 Prompt 并拉起角色专属 CLI
+    const promptText = buildRolePrompt({ stage, role, demand, injectedKnowledge, diffArtifacts, mention });
+    const promptFile = runtimePromptPath(cfg, demandId, `${role}-${stage}-`);
+    fs.writeFileSync(promptFile, promptText, 'utf8');
+
+    log(`#${demandId} [${role}/${stage}] 启动本地 CLI：${roleCfg.agent || agentMeta.agent}（model=${modelName}）`);
+    const execRes = await executeAgentCli(cfg, {
+      command: roleCfg.command,
+      promptText,
+      promptFile,
+      demandId,
+      workspace: workDir,
+      timeoutMinutes: roleCfg.timeout_minutes || 15,
+      logPrefix: `${role}-${stage}`,
+      overrideModel: overrideModel || roleCfg.model || '',
+      runId,
+      stage,
+      onLogChunk: async (lines) => {
+        await roleApi.pushRunLogs(runId, { lines });
+      },
+      onHeartbeat: async () => {
+        if (['qa_verify', 'review', 'merge_deploy'].includes(stage)) {
+          await roleApi.renewLease(demandId, { stage, extend_minutes: 15 });
+        }
+      }
+    });
+
+    if (execRes.code !== 0 || execRes.timedOut || execRes.cancelled || execRes.leaseLost) {
+      const cat = classifyFailure(execRes);
+      const snippet = extractErrorSnippet(execRes.output);
+      await roleApi.reportRun({
+        run_id: runId,
+        project_uuid: cfg.project_uuid || demand.project_uuid || '',
+        demand_id: Number(demandId),
+        node_id: getNodeId(),
+        stage,
+        agent_role: role,
+        status: 'failed',
+        attempt: 1,
+        model: execRes.model || modelName,
+        duration_ms: execRes.durationMs,
+        input_tokens: (execRes.usage && execRes.usage.input_tokens) || 0,
+        output_tokens: (execRes.usage && execRes.usage.output_tokens) || 0,
+        ...toReportFields({ ...execRes.agent, agent: roleCfg.agent || (execRes.agent && execRes.agent.agent) }),
+        failure_category: cat,
+        error_snippet: snippet,
+        started_at: startedAtIso,
+        finished_at: new Date().toISOString()
+      }).catch(() => {});
+      return { ok: false, failure_category: cat, error: snippet || `exit=${execRes.code}` };
+    }
+
+    // 5. 解析结构化 JSON 并提交对应后端接口
+    const parsed = parseStructuredJson(execRes.output) || {};
+    let submitResult = null;
+
+    if (stage === 'qa_verify') {
+      const issues = Array.isArray(parsed.issues) ? parsed.issues : [];
+      const decision = parsed.decision || (issues.length ? 'rejected' : 'passed');
+      submitResult = await roleApi.submitQa(demandId, {
+        decision,
+        summary: parsed.summary || (decision === 'passed' ? '功能校验通过' : '功能校验未通过'),
+        test_summary: parsed.test_summary || '',
+        checklist: Array.isArray(parsed.checklist) ? parsed.checklist : [],
+        issues
+      });
+    } else if (stage === 'review') {
+      submitResult = await roleApi.submitReview(demandId, {
+        security_checks: parsed.security_checks || {},
+        blocking_issues: Array.isArray(parsed.blocking_issues) ? parsed.blocking_issues : [],
+        suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : []
+      });
+    } else if (stage === 'merge_deploy') {
+      submitResult = await roleApi.submitRelease(demandId, {
+        decision: parsed.decision || 'confirmed',
+        release_note: parsed.release_note || '经自动化核验通过，确认发版',
+        deploy_url: parsed.deploy_url || ''
+      });
+    } else if (stage === 'distill') {
+      submitResult = await roleApi.distillKnowledge({
+        demand_id: Number(demandId),
+        title: parsed.title || `${demand.code || `#${demandId}`} 交付经验沉淀`,
+        category: parsed.category || 'pitfall',
+        scope_level: parsed.scope_level || 'engineering',
+        knowledge_dim: parsed.knowledge_dim || 'experience',
+        summary: parsed.summary || '交付完成后自动蒸馏沉淀',
+        content_markdown: parsed.content_markdown || execRes.output.slice(0, 4000),
+        confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0.8
+      });
+    } else if (mention) {
+      submitResult = await roleApi.mentionAgent(demandId, {
+        target_role: mention.from_agent_name || 'analyst',
+        mention_type: 'reply',
+        message: parsed.reply || execRes.output.slice(0, 1500)
+      });
+    }
+
+    // 6. 上报 AgentRun 成功
+    await roleApi.reportRun({
+      run_id: runId,
+      project_uuid: cfg.project_uuid || demand.project_uuid || '',
+      demand_id: Number(demandId),
+      node_id: getNodeId(),
+      stage,
+      agent_role: role,
+      status: 'succeeded',
+      attempt: 1,
+      model: execRes.model || modelName,
+      duration_ms: execRes.durationMs,
+      input_tokens: (execRes.usage && execRes.usage.input_tokens) || 0,
+      output_tokens: (execRes.usage && execRes.usage.output_tokens) || 0,
+      ...toReportFields({ ...execRes.agent, agent: roleCfg.agent || (execRes.agent && execRes.agent.agent) }),
+      started_at: startedAtIso,
+      finished_at: new Date().toISOString()
+    }).catch(() => {});
+
+    log(`#${demandId} [${role}/${stage}] 执行完成（${Math.round(execRes.durationMs / 1000)}s）`);
+    return { ok: true, runId, result: submitResult };
+  } finally {
+    if (sandbox && sandbox.enabled && ['merge_deploy', 'distill'].includes(stage)) {
+      sandbox.cleanup();
+    }
+  }
+}
+
+module.exports = {
+  runRoleStage,
+  parseStructuredJson,
+  buildRolePrompt
+};

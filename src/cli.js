@@ -34,6 +34,7 @@ const { readAlerts, alertsFile } = require('./alerts');
 const { checkBudget, formatTokens, formatDurationMs } = require('./finops/tracker');
 const { cmdInstall, cmdService } = require('./commands/service');
 const { cmdEval, cmdLessons } = require('./commands/eval');
+const { cmdRole, formatRolesSummary } = require('./commands/role');
 
 const BIN = path.resolve(__dirname, '..', 'bin', 'wepivot.js');
 const TEMPLATE_RULES = path.resolve(__dirname, '..', 'templates', 'agent-rules.md');
@@ -85,6 +86,8 @@ function help() {
   wepivot reject --id <id> [--note "修改意见"]  人工提出修改意见并驳回重析（需 WEPIVOT_APPROVER_TOKEN）
   wepivot rules [--refresh] [--json] [--profile <name>]
                                              拉取/查看平台下发的 Agent 规则（连接后第一步）
+  wepivot role list|set|test [role] [--enable|--disable] [--agent <name>] [--model <m>] [--token <wpat_xxx>] [--command "<cmd>"] [--auto-confirm on|off]
+                                             管理 5 岗位多 Agent 独立 Token 与执行器（analyst/coder/qa/reviewer/releaser）
   wepivot status [--profile <name>] [--json]
   wepivot ping [--profile <name>]
   wepivot sync [--profile <name>] [--force]
@@ -824,6 +827,8 @@ function cmdStatus(flags) {
         : ''
     }`
   );
+  const rolesSummary = formatRolesSummary(cfg);
+  if (rolesSummary) console.log(`  多角色协同：${rolesSummary}`);
   console.log(`  收件箱：${cfg.inbox_dir}`);
   if (state.stats) console.log(`  统计：${JSON.stringify(state.stats)}`);
 }
@@ -999,6 +1004,9 @@ async function main(argv) {
         break;
       case 'handoff':
         await cmdHandoff(flags);
+        break;
+      case 'role':
+        await cmdRole(positional, flags, loadCfg);
         break;
       case 'status':
         cmdStatus(flags);

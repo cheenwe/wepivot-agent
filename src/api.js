@@ -244,12 +244,20 @@ class WepivotApi {
     return this.request('POST', `/demands/${id}/submit_coding`, { body: payload, timeout: 120000 });
   }
 
+  submitQa(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/submit_qa`, { body: payload, timeout: 120000 });
+  }
+
   submitReview(id, payload = {}) {
     return this.request('POST', `/demands/${id}/submit_review`, { body: payload, timeout: 120000 });
   }
 
   submitMr(id, payload = {}) {
     return this.request('POST', `/demands/${id}/submit_mr`, { body: payload, timeout: 60000 });
+  }
+
+  submitRelease(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/submit_release`, { body: payload, timeout: 60000 });
   }
 
   reportCi(id, payload = {}) {

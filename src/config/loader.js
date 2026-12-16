@@ -55,6 +55,24 @@ const AUTO_IMPL_DEFAULTS = {
   verify_commands: []
 };
 
+const PIPELINE_ROLE_DEFAULTS = {
+  enabled: false,
+  agent: '',
+  model: '',
+  token: '',
+  command: '',
+  timeout_minutes: 15,
+  auto_confirm: false
+};
+
+const DEFAULT_PIPELINE_ROLES = {
+  analyst: { ...PIPELINE_ROLE_DEFAULTS, agent: 'cursor', timeout_minutes: 20 },
+  coder: { ...PIPELINE_ROLE_DEFAULTS, agent: 'deepseek', timeout_minutes: 60 },
+  qa: { ...PIPELINE_ROLE_DEFAULTS, agent: 'cursor', timeout_minutes: 15 },
+  reviewer: { ...PIPELINE_ROLE_DEFAULTS, agent: 'gemini', timeout_minutes: 15 },
+  releaser: { ...PIPELINE_ROLE_DEFAULTS, agent: 'trae', timeout_minutes: 10, auto_confirm: false }
+};
+
 const SHARED_DEFAULTS = {
   default_profile: '',
   max_concurrent_agents: 3,
@@ -121,8 +139,26 @@ function newProfile(name, seed = {}) {
     dispatch: deepMerge({ command: '', open_editor: '' }, seed.dispatch || {}),
     auto_analysis: deepMerge(AUTO_DEFAULTS, seed.auto_analysis || {}),
     auto_implementation: deepMerge(AUTO_IMPL_DEFAULTS, seed.auto_implementation || {}),
+    pipeline_roles: deepMerge(DEFAULT_PIPELINE_ROLES, seed.pipeline_roles || {}),
     notify: deepMerge({ desktop: true, min_interval_minutes: 10 }, seed.notify || {})
   };
+}
+
+function resolveRoleConfig(cfg, role) {
+  const key = String(role || '').trim().toLowerCase();
+  const base = (cfg && cfg.pipeline_roles && cfg.pipeline_roles[key]) || {};
+  const merged = deepMerge(DEFAULT_PIPELINE_ROLES[key] || PIPELINE_ROLE_DEFAULTS, base);
+  if (!merged.token && cfg && cfg.token) merged.token = cfg.token;
+  if (!merged.command) {
+    if (key === 'analyst' && cfg && cfg.auto_analysis && cfg.auto_analysis.command) {
+      merged.command = cfg.auto_analysis.command;
+      if (cfg.auto_analysis.enabled) merged.enabled = true;
+    } else if (key === 'coder' && cfg && cfg.auto_implementation && cfg.auto_implementation.command) {
+      merged.command = cfg.auto_implementation.command;
+      if (cfg.auto_implementation.enabled) merged.enabled = true;
+    }
+  }
+  return merged;
 }
 
 function ensureMigrated() {
@@ -380,6 +416,7 @@ function loadConfig({ profile, workspace } = {}) {
       inbox_root: raw.inbox_root,
       auto_analysis: AUTO_DEFAULTS,
       auto_implementation: AUTO_IMPL_DEFAULTS,
+      pipeline_roles: DEFAULT_PIPELINE_ROLES,
       notify: { desktop: true, min_interval_minutes: 10 }
     },
     found
@@ -508,6 +545,9 @@ module.exports = {
   SHARED_DEFAULTS,
   AUTO_DEFAULTS,
   AUTO_IMPL_DEFAULTS,
+  PIPELINE_ROLE_DEFAULTS,
+  DEFAULT_PIPELINE_ROLES,
+  resolveRoleConfig,
   CONFIG_PATH,
   PROFILES_DIR,
   RUNTIME_DIR,

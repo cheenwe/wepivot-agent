@@ -250,12 +250,12 @@ const TOOLS = [
   },
   {
     name: 'wepivot_claim_stage',
-    description: 'DevFlow 9 阶段角色化原子认领并自动拉取平台前置强注入知识（409=被占/防自审，429=预算或熔断）',
+    description: 'DevFlow 多角色流水线原子认领并自动拉取平台前置强注入知识（409=被占/防自审，429=预算或熔断）',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: ['integer', 'string'] },
-        stage: { type: 'string', description: 'spec_review / feasibility / repo_match / plan / coding / review / merge_deploy / distill' },
+        stage: { type: 'string', description: 'spec_review / feasibility / repo_match / plan / coding / qa_verify / review / merge_deploy / distill' },
         agent_role: { type: 'string' },
         lock_minutes: { type: 'number' }
       },
@@ -264,14 +264,14 @@ const TOOLS = [
   },
   {
     name: 'wepivot_submit_stage',
-    description: 'DevFlow 9 阶段统一提交入口：spec / feasibility / repo_match / plan / answer_questions / coding / review / mr / report_ci / oncall',
+    description: 'DevFlow 多角色阶段统一提交入口：spec / feasibility / repo_match / plan / answer_questions / coding / qa / review / mr / release / report_ci / oncall',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: ['integer', 'string'] },
         stage: {
           type: 'string',
-          enum: ['spec', 'feasibility', 'repo_match', 'plan', 'answer_questions', 'coding', 'review', 'mr', 'report_ci', 'oncall']
+          enum: ['spec', 'feasibility', 'repo_match', 'plan', 'answer_questions', 'coding', 'qa', 'review', 'mr', 'release', 'report_ci', 'oncall']
         },
         payload: { type: 'object', description: '对应阶段的提交体参数' }
       },
@@ -687,8 +687,10 @@ function createHandlers(cfg, api) {
         plan: () => api.submitPlan(args.id, body),
         answer_questions: () => api.answerQuestions(args.id, body),
         coding: () => api.submitCoding(args.id, body),
+        qa: () => api.submitQa(args.id, body),
         review: () => api.submitReview(args.id, body),
         mr: () => api.submitMr(args.id, body),
+        release: () => api.submitRelease(args.id, body),
         report_ci: () => api.reportCi(args.id, body),
         oncall: () => api.submitOncall(args.id, body)
       };
