@@ -534,10 +534,45 @@ function runtimePromptPath(cfg, demandId, prefix = '') {
   return path.join(paths.promptsDir, `${prefix}${demandId}.md`);
 }
 
+const TRANSIENT_TLS_RE =
+  /Client network socket disconnected before secure TLS|TLS connection was established|ECONNRESET|EAI_AGAIN|ETIMEDOUT/i;
+
 /**
- * 安全执行 Agent CLI：通过 spawn 直接拉起进程并通过 stdin 管道传入 promptText
+ * 安全执行 Agent CLI（带 1 次瞬时 TLS/网络断开 4s 自动退避重试）
  */
-function executeAgentCli(cfg, {
+async function executeAgentCli(cfg, opts = {}) {
+  const maxAttempts = 2;
+  let lastRes = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const res = await executeAgentCliOnce(cfg, opts);
+    lastRes = res;
+    if (
+      res.code !== 0 &&
+      !res.timedOut &&
+      !res.cancelled &&
+      !res.leaseLost &&
+      attempt < maxAttempts &&
+      TRANSIENT_TLS_RE.test(String(res.output || ''))
+    ) {
+      if (typeof opts.onLogChunk === 'function') {
+        try {
+          Promise.resolve(opts.onLogChunk(['[retry] 检测到瞬时网络/TLS 断开，4s 后自动重试…'])).catch(() => {});
+        } catch (_err) {
+          /* ignore */
+        }
+      }
+      await new Promise((r) => setTimeout(r, 4000));
+      continue;
+    }
+    return res;
+  }
+  return lastRes;
+}
+
+/**
+ * 单次执行 Agent CLI：通过 spawn 直接拉起进程并通过 stdin 管道传入 promptText
+ */
+function executeAgentCliOnce(cfg, {
   command,
   promptText,
   promptFile,
