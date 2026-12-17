@@ -7,11 +7,16 @@ const os = require('os');
 const path = require('path');
 
 const {
+  buildSafeSpawnSpec,
   classifyFailure,
   isRetryableFailure,
+  maxRetriesFor,
   retryDelayMs,
   isRefusalOutput
 } = require('../src/runner/executor');
+const { validateImplementationOutput } = require('../src/runner/contract');
+const { collectDiffArtifacts } = require('../src/runner/worktree');
+const { execFileSync } = require('child_process');
 const {
   stageKeyOf,
   fingerprintOf,
@@ -53,10 +58,17 @@ async function main() {
   assert.strictEqual(isRefusalOutput(legitimateAnalysis, { hasStructuredSections: true }), false);
   assert.strictEqual(isRefusalOutput('抱歉，我无法执行该操作，请确认后再试。'), true);
 
-  // 2. P0.1: 非瞬态失败也具备冷却退避时间（5m -> 15m -> 30m），避免 1 分钟后立刻重复认领
-  assert.strictEqual(retryDelayMs(1, 'CONTRACT_INVALID'), 5 * 60 * 1000);
-  assert.strictEqual(retryDelayMs(2, 'CONTRACT_INVALID'), 15 * 60 * 1000);
-  assert.strictEqual(retryDelayMs(3, 'CONTRACT_INVALID'), 30 * 60 * 1000);
+  // 2. P0.1: 失败退避策略
+  // - 契约类失败改为有限次重试（最多 3 次），走瞬态退避 2m -> 5m -> 10m
+  // - 其它非瞬态失败仍保持 5m -> 15m -> 30m 冷却，避免 1 分钟后立刻重复认领
+  assert.strictEqual(isRetryableFailure('CONTRACT_INVALID'), true);
+  assert.strictEqual(retryDelayMs(1, 'CONTRACT_INVALID'), 2 * 60 * 1000);
+  assert.strictEqual(retryDelayMs(2, 'CONTRACT_INVALID'), 5 * 60 * 1000);
+  assert.strictEqual(retryDelayMs(3, 'CONTRACT_INVALID'), 10 * 60 * 1000);
+  assert.strictEqual(maxRetriesFor('CONTRACT_INVALID', 24), 3);
+  assert.strictEqual(retryDelayMs(1, 'NO_CODE_CHANGE'), 5 * 60 * 1000);
+  assert.strictEqual(retryDelayMs(2, 'NO_CODE_CHANGE'), 15 * 60 * 1000);
+  assert.strictEqual(retryDelayMs(3, 'NO_CODE_CHANGE'), 30 * 60 * 1000);
 
   // 3. P0.2: claimAnalysis / claimImplementation 遇 429 直接熔断为 gave_up + BUDGET_EXCEEDED
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wepivot-hardening-'));
@@ -186,6 +198,62 @@ async function main() {
 
   assert.ok(matchesAnyGlob('.gitlab-ci.yml', DEFAULT_PROTECTED_PATHS));
   assert.ok(matchesAnyGlob('services/api/.gitlab-ci.yml', DEFAULT_PROTECTED_PATHS));
+
+  // 7. agy chat 剥离 + --mode plan + CLI_CONFIG_ERROR 不可重试
+  const agySpec = buildSafeSpawnSpec('agy chat -p "$(cat {prompt})" --output-format stream-json', {
+    promptText: 'please review',
+    readOnly: true
+  });
+  assert.strictEqual(path.basename(agySpec.bin), 'agy');
+  assert(!agySpec.args.includes('chat'), 'legacy chat subcommand must be stripped');
+  assert(agySpec.args.includes('--mode') && agySpec.args.includes('plan'), 'readOnly agy should add --mode plan');
+  assert.strictEqual(
+    classifyFailure({ code: 2, output: 'Error: unexpected argument "chat".' }),
+    'CLI_CONFIG_ERROR'
+  );
+  assert.strictEqual(isRetryableFailure('CLI_CONFIG_ERROR'), false);
+  assert.strictEqual(retryDelayMs(1, 'CLI_CONFIG_ERROR'), 0);
+
+  // 8. contract.js 容错 JSON（尾随逗号 / 转义块 / 跳过手动检查项不误杀）+ 显式 fail 仍拦截
+  const trailingCommaOut = `### 实施内容\n已完成功能\n\`\`\`json\n{\n  "implementation_summary": "完成全链路逻辑改造并通过类型检查和语法检查验证",\n  "public_note": "功能已开发完成，请测试验证",\n  "tests": [\n    { "name": "类型检查", "command": "vue-tsc", "passed": true, "status": "pass" },\n    { "name": "浏览器手工点检", "passed": false, "status": "manual", "detail": "无浏览器环境未执行" },\n  ],\n}\n\`\`\``;
+  const okCheck = validateImplementationOutput(trailingCommaOut);
+  assert.strictEqual(okCheck.ok, true, okCheck.errorSummary);
+  assert.strictEqual(okCheck.data.tests.length, 1);
+  assert.strictEqual(okCheck.data.skipped_tests.length, 1);
+
+  const escapedJsonOut = `\`\`\`json\n"{\\n  \\"implementation_summary\\": \\"完成多字段修复并且通过本地自动检查\\",\\n  \\"public_note\\": \\"已完成修复\\",\\n  \\"tests\\": [{\\"name\\": \\"lint\\", \\"passed\\": true}]\\n}"\n\`\`\``;
+  assert.strictEqual(validateImplementationOutput(escapedJsonOut).ok, true);
+
+  const realFailOut = `\`\`\`json\n{"implementation_summary":"尝试修复但断言仍失败需要打回处理检查","public_note":"处理中","tests":[{"name":"unit","passed":false,"status":"fail","detail":"assertion failed"}]}\n\`\`\``;
+  assert.strictEqual(validateImplementationOutput(realFailOut).ok, false);
+
+  // 9. runVerifyCommands if_changed 前缀触发过滤 + collectDiffArtifacts business_files 排除 .wepivot
+  const scopedVerify = runVerifyCommands(
+    [
+      { name: 'api-check', if_changed: 'api/', command: 'echo api-ran' },
+      { name: 'web-check', if_changed: 'web/', command: 'echo web-ran' }
+    ],
+    tmpDir,
+    { changedFiles: ['web/src/App.vue'] }
+  );
+  assert.strictEqual(scopedVerify.length, 1);
+  assert.strictEqual(scopedVerify[0].name, 'web-check');
+
+  const gitRepoDir = path.join(tmpDir, 'mini-repo');
+  fs.mkdirSync(gitRepoDir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: gitRepoDir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitRepoDir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: gitRepoDir });
+  fs.writeFileSync(path.join(gitRepoDir, 'README.md'), 'init\n');
+  execFileSync('git', ['add', '-A'], { cwd: gitRepoDir });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: gitRepoDir });
+  fs.mkdirSync(path.join(gitRepoDir, '.wepivot'), { recursive: true });
+  fs.writeFileSync(path.join(gitRepoDir, '.wepivot', 'lessons.md'), '# lesson\n');
+  execFileSync('git', ['add', '-A'], { cwd: gitRepoDir });
+  execFileSync('git', ['commit', '-m', 'lessons only'], { cwd: gitRepoDir });
+  const onlyLessonsDiff = collectDiffArtifacts([{ worktreeDir: gitRepoDir, relPath: '' }], { baseRef: 'HEAD~1' });
+  assert.deepStrictEqual(onlyLessonsDiff.changed_files, ['.wepivot/lessons.md']);
+  assert.deepStrictEqual(onlyLessonsDiff.business_files, []);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
   console.log('PASS verify_hardening_p0_p2 (all P0/P1/P2 assertions green)');

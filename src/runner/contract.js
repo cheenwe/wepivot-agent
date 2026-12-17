@@ -42,7 +42,75 @@ const ImplementationSchema = z.object({
   lessons_learned: z.array(LessonItemSchema).optional()
 });
 
-/** 提取输出中最后一个 ```json 代码块，并剥离生成纯 Markdown 正文 */
+/** 容错解析 JSON：兼容尾随逗号、外层双引号转义或字面 \\n / \" 转义块 */
+function tryParseJsonRelaxed(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return { ok: false, value: null, error: 'JSON 内容为空' };
+
+  const parsePlainObj = (src) => {
+    const val = JSON.parse(src);
+    if (typeof val === 'string') {
+      const inner = val.trim();
+      if (inner.startsWith('{') && inner.endsWith('}')) {
+        return JSON.parse(inner);
+      }
+    }
+    return val;
+  };
+
+  try {
+    const val = parsePlainObj(text);
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      return { ok: true, value: val, error: '' };
+    }
+    return { ok: false, value: null, error: 'JSON 根节点必须是对象' };
+  } catch (firstErr) {
+    const candidates = [];
+    const noTrailingComma = text.replace(/,\s*([}\]])/g, '$1');
+    if (noTrailingComma !== text) candidates.push(noTrailingComma);
+
+    if (/\\[nrt"]/.test(noTrailingComma)) {
+      const unescaped = noTrailingComma
+        .replace(/\\"/g, '"')
+        .replace(/\\r\\n/g, '\n')
+        .replace(/\\n/g, '\n')
+        .replace(/\\t/g, '\t')
+        .replace(/,\s*([}\]])/g, '$1');
+      candidates.push(unescaped);
+    }
+
+    for (const candidate of candidates) {
+      try {
+        const val = parsePlainObj(candidate);
+        if (val && typeof val === 'object' && !Array.isArray(val)) {
+          return { ok: true, value: val, error: '' };
+        }
+      } catch (_err) {
+        /* try next */
+      }
+    }
+    return { ok: false, value: null, error: `JSON 语法解析失败：${firstErr.message}` };
+  }
+}
+
+/** 兜底：从正文里找最后一个可解析的裸 JSON 对象（Agent 偶尔漏写 ```json 围栏） */
+function findBareJsonObject(text) {
+  const raw = String(text || '');
+  const end = raw.lastIndexOf('}');
+  if (end < 0) return null;
+  let start = raw.lastIndexOf('{', end);
+  while (start >= 0) {
+    const candidate = raw.slice(start, end + 1).trim();
+    const res = tryParseJsonRelaxed(candidate);
+    if (res.ok && res.value) {
+      return { raw: candidate, parsed: res.value, start, end: end + 1 };
+    }
+    if (start === 0) break;
+    start = raw.lastIndexOf('{', start - 1);
+  }
+  return null;
+}
+
 function extractLastJsonBlock(text) {
   const raw = String(text || '');
   const blocks = [...raw.matchAll(/```json\s*([\s\S]*?)```/gi)];
@@ -56,43 +124,43 @@ function extractLastJsonBlock(text) {
     .trim();
 
   if (!blocks.length) {
-    return {
-      hasJson: false,
-      rawJson: '',
-      parsed: null,
-      parseError: '未找到 ```json 代码块',
-      markdown
-    };
-  }
-
-  const rawJson = String(blocks[blocks.length - 1][1] || '').trim();
-  try {
-    const parsed = JSON.parse(rawJson);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const bare = findBareJsonObject(raw);
+    if (!bare) {
       return {
-        hasJson: true,
-        rawJson,
+        hasJson: false,
+        rawJson: '',
         parsed: null,
-        parseError: 'JSON 根节点必须是对象',
+        parseError: '未找到 ```json 代码块',
         markdown
       };
     }
     return {
       hasJson: true,
-      rawJson,
-      parsed,
+      rawJson: bare.raw,
+      parsed: bare.parsed,
       parseError: '',
-      markdown
+      markdown: raw.slice(0, bare.start).replace(/```\s*$/i, '').trim()
     };
-  } catch (err) {
+  }
+
+  const rawJson = String(blocks[blocks.length - 1][1] || '').trim();
+  const res = tryParseJsonRelaxed(rawJson);
+  if (!res.ok) {
     return {
       hasJson: true,
       rawJson,
       parsed: null,
-      parseError: `JSON 语法解析失败：${err.message}`,
+      parseError: res.error || 'JSON 语法解析失败',
       markdown
     };
   }
+  return {
+    hasJson: true,
+    rawJson,
+    parsed: res.value,
+    parseError: '',
+    markdown
+  };
 }
 
 function formatZodIssues(issues) {
@@ -191,36 +259,49 @@ function validateImplementationOutput(text, { fallbackPassedTests = [] } = {}) {
 
   const src = extracted.parsed;
   const rawTests = Array.isArray(src.tests) ? src.tests : [];
-  const normalizedTests = rawTests.map((item) => {
-    if (!item || typeof item !== 'object') return item;
-    const passed =
-      typeof item.passed === 'boolean'
-        ? item.passed
-        : String(item.status || '').toLowerCase() === 'pass'
-          ? true
-          : false;
-    return {
-      name: String(item.name || item.command || '').trim(),
-      passed,
-      command: item.command !== undefined ? String(item.command) : '',
-      detail: item.detail !== undefined ? String(item.detail).slice(0, MAX_TEST_DETAIL) : ''
-    };
-  });
+  const candidateTests = [];
+  const skippedTests = [];
+  for (const item of rawTests) {
+    if (!item || typeof item !== 'object') {
+      candidateTests.push(item);
+      continue;
+    }
+    const statusStr = String(item.status || '').trim().toLowerCase();
+    const detailStr = item.detail !== undefined ? String(item.detail).slice(0, MAX_TEST_DETAIL) : '';
+    const explicitlyPassed = item.passed === true || statusStr === 'pass' || statusStr === 'passed';
+    const explicitlyFailed = statusStr === 'fail' || statusStr === 'failed' || statusStr === 'error';
+    const isSkippedOrManual =
+      !explicitlyPassed &&
+      !explicitlyFailed &&
+      (['skip', 'skipped', 'manual', 'pending', 'not_run', 'na', 'n/a'].includes(statusStr) ||
+        (item.passed === false && /未执行|手动|手工|跳过|浏览器|生产环境|环境限制|需人工/.test(detailStr)));
 
-  // 若运行器自带 verify_commands 已全部通过，且 Agent 未重复列举 tests，允许合并进 tests 通过契约
+    const entry = {
+      name: String(item.name || item.command || '').trim(),
+      passed: explicitlyPassed,
+      command: item.command !== undefined ? String(item.command) : '',
+      detail: detailStr
+    };
+    if (isSkippedOrManual) {
+      skippedTests.push(entry);
+    } else {
+      candidateTests.push(entry);
+    }
+  }
+
+  // 若运行器自带 verify_commands 已全部通过，且 Agent 未提供自动化通过项（或仅写了跳过/手动项），允许合并进通过契约
+  const fallbackList = Array.isArray(fallbackPassedTests)
+    ? fallbackPassedTests
+        .filter((t) => t && (t.passed === true || t.status === 'pass'))
+        .map((t) => ({
+          name: String(t.name || t.command || 'verify').trim(),
+          passed: true,
+          command: String(t.command || ''),
+          detail: String(t.detail || '').slice(0, MAX_TEST_DETAIL)
+        }))
+    : [];
   const effectiveTests =
-    normalizedTests.length > 0
-      ? normalizedTests
-      : Array.isArray(fallbackPassedTests)
-        ? fallbackPassedTests
-            .filter((t) => t && (t.passed === true || t.status === 'pass'))
-            .map((t) => ({
-              name: String(t.name || t.command || 'verify').trim(),
-              passed: true,
-              command: String(t.command || ''),
-              detail: String(t.detail || '').slice(0, MAX_TEST_DETAIL)
-            }))
-        : [];
+    candidateTests.length > 0 ? candidateTests : fallbackList;
 
   const actualHoursNum =
     src.actual_hours !== undefined && src.actual_hours !== null && String(src.actual_hours).trim() !== ''
@@ -278,6 +359,7 @@ function validateImplementationOutput(text, { fallbackPassedTests = [] } = {}) {
       actual_hours: res.data.actual_hours,
       files_changed: res.data.files_changed || [],
       lessons_learned: res.data.lessons_learned || [],
+      skipped_tests: skippedTests,
       tests: res.data.tests.map((item) => ({
         name: item.name,
         command: item.command || '',
@@ -321,12 +403,64 @@ ${tail}
 `;
 }
 
+/** 构造实施阶段轻量格式修正 Prompt（代码已改且验证通过时，仅补全/修正 JSON，避免整轮作废） */
+function buildImplementationFormatRepairPrompt(
+  rawOutput,
+  issues,
+  { changedFiles = [], verifyResults = [] } = {}
+) {
+  const tail = String(rawOutput || '').slice(-2000);
+  const issuesText = formatZodIssues(issues) || '- JSON 缺失或字段不符合契约';
+  const filesList = Array.isArray(changedFiles) && changedFiles.length
+    ? changedFiles.slice(0, 20).map((f) => `- ${f}`).join('\n')
+    : '（以实际工作区改动为准）';
+  const verifyList = Array.isArray(verifyResults) && verifyResults.length
+    ? verifyResults.slice(0, 10).map((v) => `- ${v.command} [${v.status}]`).join('\n')
+    : '（以已执行的测试为准）';
+  return `你刚才已经完成了当前工作目录的代码改造与验证，但末尾用于机器解析的 JSON 代码块缺失或校验未通过。
+请**不要修改任何代码文件**，不要重写长篇 Markdown 正文，只需根据下方报错信息、实际改动文件与验证记录，直接修正并**只输出一个合法的 \`\`\`json 代码块**。
+
+## 校验报错详情
+${issuesText}
+
+## 工作区实际改动文件
+${filesList}
+
+## 本地验证结果
+${verifyList}
+
+## 原输出末尾片段
+\`\`\`text
+${tail}
+\`\`\`
+
+## 必须严格满足的 JSON 结构
+\`\`\`json
+{
+  "implementation_summary": "简述改了什么与验证结论（不少于50字）",
+  "public_note": "面向客户的简短进度说明（禁止出现文件路径、表名或敏感信息）",
+  "actual_hours": 1.5,
+  "files_changed": ["相对路径"],
+  "tests": [
+    { "name": "检查项名称", "command": "实际执行的命令", "passed": true, "status": "pass", "detail": "关键输出" }
+  ]
+}
+\`\`\`
+要求：
+1. \`tests\` 中**只能列出真实通过的检查项**（至少 1 项且 \`passed\` 必须为 \`true\`）；未在当前环境执行的浏览器手工检查不要放进 \`tests\`。
+2. \`implementation_summary\` 不少于 30 字，\`public_note\` 非空且不含 \`/\` 或代码文件名后缀。
+3. 仅输出一个 \`\`\`json ... \`\`\` 代码块，不要附加多余文字。
+`;
+}
+
 module.exports = {
   AnalysisSchema,
   ImplementationSchema,
+  tryParseJsonRelaxed,
   extractLastJsonBlock,
   formatZodIssues,
   validateAnalysisOutput,
   validateImplementationOutput,
-  buildAnalysisFormatRepairPrompt
+  buildAnalysisFormatRepairPrompt,
+  buildImplementationFormatRepairPrompt
 };

@@ -321,10 +321,18 @@ function createProfileWorker(cfg, semaphore) {
           } else if (out && out.skipped) {
             roleStageCooldown.set(key, Date.now() + ROLE_STAGE_COOLDOWN_MS);
           } else if (out) {
-            roleStageCooldown.set(key, Date.now() + Math.floor(ROLE_STAGE_COOLDOWN_MS / 2));
-            log(`#${demandId} [${role}/${stage}] 执行失败（${out.failure_category || out.error || 'unknown'}）`);
+            const isConfigOrAuthErr = ['CLI_CONFIG_ERROR', 'AUTH_ERROR'].includes(String(out.failure_category || ''));
+            roleStageCooldown.set(
+              key,
+              Date.now() + (isConfigOrAuthErr ? 30 * 60 * 1000 : Math.floor(ROLE_STAGE_COOLDOWN_MS / 2))
+            );
+            log(
+              `#${demandId} [${role}/${stage}] 执行失败（${out.failure_category || out.error || 'unknown'}）${
+                isConfigOrAuthErr ? '，已冷却 30 分钟等待修复配置' : ''
+              }`
+            );
             sendAlert(cfg, {
-              level: 'warning',
+              level: isConfigOrAuthErr ? 'error' : 'warning',
               title: `#${demandId} [${role}] ${stage} 阶段执行失败`,
               message: String(out.error || out.failure_category || '').slice(0, 180),
               demand_id: Number(demandId),

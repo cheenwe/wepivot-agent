@@ -31,7 +31,9 @@ const AUTO_DEFAULTS = {
   fast_model: '',
   reasoning_model: '',
   fallback_models: [],
-  timeout_minutes: 20
+  timeout_minutes: 20,
+  timeout_multiplier: 2,
+  idle_timeout_minutes: 10
 };
 
 // 自动实施：默认关闭，需人工开启；启用 worktree 隔离后允许同项目多需求并行实施
@@ -48,8 +50,12 @@ const AUTO_IMPL_DEFAULTS = {
   auto_push: false,
   auto_pr: false,
   worktree_links: [],
+  worktree_copy: [],
+  worktree_repos: [],
   setup_commands: [],
   timeout_minutes: 60,
+  timeout_multiplier: 2,
+  idle_timeout_minutes: 15,
   max_attempts: 2,
   max_verify_repairs: 2,
   verify_commands: []
@@ -317,6 +323,10 @@ function mergeRepoContract(cfg, contract) {
     out.auto_implementation = {
       ...out.auto_implementation,
       base_branch: out.auto_implementation.base_branch || out.base_branch || contract.base_branch || '',
+      use_worktree:
+        contract.implementation.use_worktree !== undefined
+          ? Boolean(contract.implementation.use_worktree)
+          : out.auto_implementation.use_worktree,
       verify_commands: localVerify.length ? localVerify : repoVerify,
       timeout_minutes:
         contract.implementation.timeout_minutes !== undefined &&
@@ -329,6 +339,14 @@ function mergeRepoContract(cfg, contract) {
         out.auto_implementation.max_attempts === AUTO_IMPL_DEFAULTS.max_attempts
           ? Number(contract.implementation.max_attempts)
           : out.auto_implementation.max_attempts,
+      timeout_multiplier:
+        contract.implementation.timeout_multiplier !== undefined
+          ? Number(contract.implementation.timeout_multiplier)
+          : out.auto_implementation.timeout_multiplier,
+      idle_timeout_minutes:
+        contract.implementation.idle_timeout_minutes !== undefined
+          ? Number(contract.implementation.idle_timeout_minutes)
+          : out.auto_implementation.idle_timeout_minutes,
       auto_push:
         out.auto_implementation.auto_push || Boolean(contract.implementation.auto_push),
       auto_pr:
@@ -338,6 +356,18 @@ function mergeRepoContract(cfg, contract) {
           ? out.auto_implementation.worktree_links
           : Array.isArray(contract.implementation.worktree_links)
             ? contract.implementation.worktree_links.filter(Boolean)
+            : [],
+      worktree_copy:
+        (out.auto_implementation.worktree_copy && out.auto_implementation.worktree_copy.length)
+          ? out.auto_implementation.worktree_copy
+          : Array.isArray(contract.implementation.worktree_copy)
+            ? contract.implementation.worktree_copy.filter(Boolean)
+            : [],
+      worktree_repos:
+        (out.auto_implementation.worktree_repos && out.auto_implementation.worktree_repos.length)
+          ? out.auto_implementation.worktree_repos
+          : Array.isArray(contract.implementation.worktree_repos)
+            ? contract.implementation.worktree_repos.filter(Boolean)
             : [],
       setup_commands:
         (out.auto_implementation.setup_commands && out.auto_implementation.setup_commands.length)

@@ -12,6 +12,7 @@ const { createWorktreeSandbox } = require('./worktree');
 const { describeAgent, toReportFields } = require('./agent_identity');
 const { getNodeId, generateRunId } = require('../daemon/scheduler');
 const { formatCorrections } = require('../tasks');
+const { sendAlert } = require('../alerts');
 
 /** 从 CLI 输出中提取最后一个 JSON 代码块或裸 JSON 对象 */
 function parseStructuredJson(output) {
@@ -98,8 +99,8 @@ function buildRolePrompt({ stage, role, demand, injectedKnowledge, diffArtifacts
   if (stage === 'qa_verify') {
     commonHeader.push(
       '## 你的唯一职责（QA 功能校验）',
-      '1. 严格对照「已批准实施方案」与「拟改造清单」，验证全部功能点是否实现完整，并在当前工作区真实运行相关语法检查或单元测试。',
-      '2. 只关注功能完整性、边界条件与测试通过情况；禁止对代码风格吹毛求疵。',
+      '1. 严格对照「已批准实施方案」「拟改造清单」与真实业务代码 Diff，重点核查：全入口功能闭环（列表/详情/编辑/看板）、Vue `v-if` 弹窗 `watch(..., { immediate: true })` 首次回显、中文枚举文案（禁止裸露英文枚举值）、看板名称防遮挡、既有人工字段防误覆盖、前后端接口强参数与事务一致性，并在当前工作区真实运行相关语法检查或单元测试。',
+      '2. 只关注真实代码功能完整性、边界条件与自动化测试通过情况；禁止对代码风格吹毛求疵。若因当前为无 GUI 浏览器环境无法进行页面手工点击验收，仅在 `checklist` 或 `summary` 中注明环境限制即可，不得仅因无浏览器环境而驳回已通过静态检查与代码核验的正确实现。',
       '3. 在回答末尾**必须**输出一个合法的 ```json 代码块，格式如下：',
       '```json',
       '{',
@@ -251,12 +252,58 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         baseBranch: (cfg.auto_implementation && cfg.auto_implementation.base_branch) || cfg.base_branch || '',
         preserveExistingBranch: true,
         worktreeLinks: (cfg.auto_implementation && cfg.auto_implementation.worktree_links) || [],
+        worktreeCopy: (cfg.auto_implementation && cfg.auto_implementation.worktree_copy) || [],
+        repoAllowlist: (cfg.auto_implementation && cfg.auto_implementation.worktree_repos) || [],
         log
       });
       if (sandbox && sandbox.enabled) {
         workDir = sandbox.sandboxDir;
         diffArtifacts = sandbox.collectDiff();
       }
+    }
+
+    // 3.5 QA / Review 前置空 Diff 拦截：分支无非 .wepivot 真实业务代码改动时直接短路，避免空耗 CLI Token
+    if (
+      ['qa_verify', 'review'].includes(stage) &&
+      sandbox &&
+      sandbox.enabled &&
+      Array.isArray(diffArtifacts.business_files) &&
+      diffArtifacts.business_files.length === 0 &&
+      (diffArtifacts.added_lines || 0) === 0 &&
+      (diffArtifacts.deleted_lines || 0) === 0
+    ) {
+      const emptyReason = '当前特性分支无真实业务代码改动（仅含 .wepivot 元数据或为空分支），请重新实施并确认子仓库已提交';
+      log(`#${demandId} [${role}/${stage}] ${emptyReason}`);
+      let submitResult = null;
+      if (stage === 'qa_verify') {
+        submitResult = await roleApi.submitQa(demandId, {
+          decision: 'rejected',
+          summary: emptyReason,
+          test_summary: '前置分支 Diff 检查失败：未检测到非 .wepivot 业务文件改动',
+          checklist: [{ item: '分支业务代码变更检查', passed: false }],
+          issues: [{ file: 'git-branch', detail: emptyReason }]
+        }).catch(() => null);
+      }
+      await roleApi.reportRun({
+        run_id: runId,
+        project_uuid: cfg.project_uuid || demand.project_uuid || '',
+        demand_id: Number(demandId),
+        node_id: getNodeId(),
+        stage,
+        agent_role: role,
+        status: 'failed',
+        attempt: 1,
+        model: modelName,
+        duration_ms: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        ...toReportFields({ ...agentMeta, agent: roleCfg.agent || agentMeta.agent }),
+        failure_category: 'EMPTY_CODE_DIFF',
+        error_snippet: emptyReason,
+        started_at: startedAtIso,
+        finished_at: new Date().toISOString()
+      }).catch(() => {});
+      return { ok: false, failure_category: 'EMPTY_CODE_DIFF', error: emptyReason, result: submitResult };
     }
 
     // 4. 组装 Prompt 并拉起角色专属 CLI
@@ -272,10 +319,13 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
       demandId,
       workspace: workDir,
       timeoutMinutes: roleCfg.timeout_minutes || 15,
+      timeoutMultiplier: roleCfg.timeout_multiplier || 2,
+      idleTimeoutMinutes: roleCfg.idle_timeout_minutes || 10,
       logPrefix: `${role}-${stage}`,
       overrideModel: overrideModel || roleCfg.model || '',
       runId,
       stage,
+      readOnly: ['review', 'distill'].includes(stage),
       onLogChunk: async (lines) => {
         await roleApi.pushRunLogs(runId, { lines });
       },
@@ -289,6 +339,15 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
     if (execRes.code !== 0 || execRes.timedOut || execRes.cancelled || execRes.leaseLost) {
       const cat = classifyFailure(execRes);
       const snippet = extractErrorSnippet(execRes.output);
+      if (cat === 'CLI_CONFIG_ERROR' || cat === 'AUTH_ERROR') {
+        sendAlert(cfg, {
+          level: 'error',
+          title: `[${role}] ${cat === 'AUTH_ERROR' ? '鉴权失败' : '本地 CLI 配置错误'}`,
+          message: `#${demandId} [${role}/${stage}] ${snippet || `exit=${execRes.code}`}`.slice(0, 220),
+          demand_id: Number(demandId),
+          key: `${cat.toLowerCase()}:${role}:${cfg.name}`
+        });
+      }
       await roleApi.reportRun({
         run_id: runId,
         project_uuid: cfg.project_uuid || demand.project_uuid || '',

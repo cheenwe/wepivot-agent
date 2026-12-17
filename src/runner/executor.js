@@ -116,18 +116,22 @@ const AGY_MAX_INLINE_PROMPT_BYTES = 180 * 1024;
 /** 将旧版 sh -c 'agy ... -p "$(cat)"' 或 antigravity 别名还原为直接执行的 agy token 列表 */
 function unwrapLegacyAgyTokens(tokens) {
   if (!tokens.length) return tokens;
-  const first = path.basename(tokens[0]).toLowerCase();
+  let out = tokens;
+  const first = path.basename(out[0]).toLowerCase();
   if (first === 'antigravity') {
-    return ['agy', ...tokens.slice(1)];
-  }
-  if (/^(?:sh|bash|zsh)$/.test(first) && tokens[1] === '-c' && tokens[2]) {
-    const inner = splitCommandArgs(tokens[2]);
+    out = ['agy', ...out.slice(1)];
+  } else if (/^(?:sh|bash|zsh)$/.test(first) && out[1] === '-c' && out[2]) {
+    const inner = splitCommandArgs(out[2]);
     if (inner.length && /^(?:agy|antigravity)$/i.test(path.basename(inner[0]))) {
       const normalizedBin = path.basename(inner[0]).toLowerCase() === 'antigravity' ? 'agy' : inner[0];
-      return [normalizedBin, ...inner.slice(1)];
+      out = [normalizedBin, ...inner.slice(1)];
     }
   }
-  return tokens;
+  // 兼容旧版无效子命令 `agy chat ...`：实际 CLI 无 chat 子命令，自动剥离避免 unexpected argument "chat"
+  if (out.length > 1 && path.basename(out[0]).toLowerCase() === 'agy' && out[1] === 'chat') {
+    out = [out[0], ...out.slice(2)];
+  }
+  return out;
 }
 
 /**
@@ -360,7 +364,7 @@ function formatLiveLogLine(line, opts = {}) {
  * - 对 Antigravity CLI（agy）改用原生直连 spawn，通过 -p <promptText> 传参（无 Shell 注入风险，超大提示词自动降级 --add-dir + 读文件提示）
  * - 如存在 overrideModel，则替换或追加 --model <overrideModel>
  */
-function buildSafeSpawnSpec(rawCommand, { promptFile, promptText, overrideModel, extraDirs = [] } = {}) {
+function buildSafeSpawnSpec(rawCommand, { promptFile, promptText, overrideModel, extraDirs = [], readOnly = false } = {}) {
   const tokens = unwrapLegacyAgyTokens(splitCommandArgs(rawCommand));
   if (!tokens.length) throw new Error('未配置可执行的 Agent CLI 命令');
 
@@ -445,6 +449,9 @@ function buildSafeSpawnSpec(rawCommand, { promptFile, promptText, overrideModel,
 
   // Antigravity CLI（agy）：直接附加 --add-dir（确保可读取本地截图/附件与提示词目录）与 -p <prompt>
   if (isAgy) {
+    if (readOnly && !args.some((a) => a === '--mode' || a.startsWith('--mode='))) {
+      args.push('--mode', 'plan');
+    }
     const dirsToAdd = new Set();
     for (const d of Array.isArray(extraDirs) ? extraDirs : []) {
       if (d && fs.existsSync(d)) dirsToAdd.add(path.resolve(d));
@@ -579,10 +586,13 @@ function executeAgentCliOnce(cfg, {
   demandId,
   workspace,
   timeoutMinutes = 20,
+  timeoutMultiplier = 2,
+  idleTimeoutMinutes = 0,
   logPrefix = 'auto',
   overrideModel = '',
   runId = '',
   stage = '',
+  readOnly = false,
   onLogChunk = null,
   onHeartbeat = null,
   heartbeatIntervalMs = 5 * 60 * 1000
@@ -597,7 +607,7 @@ function executeAgentCliOnce(cfg, {
     const attDir = path.join(getRuntimePaths(cfg.name).attachmentsDir, String(demandId));
     if (fs.existsSync(attDir)) extraDirs.push(attDir);
   }
-  const spec = buildSafeSpawnSpec(command, { promptFile, promptText: content, overrideModel, extraDirs });
+  const spec = buildSafeSpawnSpec(command, { promptFile, promptText: content, overrideModel, extraDirs, readOnly });
   const agent = describeAgent(command);
   const logFile = runtimeLogPath(cfg, demandId, logPrefix);
   const logStream = fs.createWriteStream(logFile, { flags: 'w' });
@@ -708,11 +718,32 @@ function executeAgentCliOnce(cfg, {
           }, heartbeatIntervalMs)
         : null;
 
+    // 超时策略：基础超时 + 持续有输出时可延长到硬上限；静默过久判定卡死，尽早释放
     const timeoutMs = Math.max(Number(timeoutMinutes) || 20, 1) * 60 * 1000;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminate(child);
-    }, timeoutMs);
+    const multiplier = Math.max(Number(timeoutMultiplier) || 1, 1);
+    const hardCapMs = timeoutMs * multiplier;
+    const idleMs = Math.max(Number(idleTimeoutMinutes) || 0, 0) * 60 * 1000;
+    let timeoutReason = '';
+    const watchIntervalMs = idleMs > 0 ? Math.min(20000, Math.max(1000, Math.floor(idleMs / 2))) : 20000;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      if (timedOut) return;
+      if (idleMs > 0 && now - lastOutputAtMs >= idleMs) {
+        const idleLabel =
+          idleMs >= 60000 ? `${Math.round(idleMs / 60000)} 分钟` : `${Math.round(idleMs / 1000)} 秒`;
+        timeoutReason = `CLI 已静默 ${idleLabel}无输出，判定卡死`;
+        timedOut = true;
+        terminate(child);
+        return;
+      }
+      if (now - startedAt >= hardCapMs) {
+        const minutes = Math.round(hardCapMs / 60000);
+        timeoutReason =
+          hardCapMs > timeoutMs ? `超过硬上限 ${minutes} 分钟（基础 ${timeoutMinutes} 分钟）` : `超过 ${minutes} 分钟`;
+        timedOut = true;
+        terminate(child);
+      }
+    }, watchIntervalMs);
 
     let settled = false;
     const finalize = (code, extraErr = '') => {
@@ -722,7 +753,7 @@ function executeAgentCliOnce(cfg, {
       if (runId && activeRunsById.get(String(runId)) === runEntry) {
         activeRunsById.delete(String(runId));
       }
-      clearTimeout(timer);
+      clearInterval(timer);
       if (logFlushTimer) clearInterval(logFlushTimer);
       if (leaseTimer) clearInterval(leaseTimer);
       if (partialLine.trim()) {
@@ -774,6 +805,7 @@ function executeAgentCliOnce(cfg, {
         resolve({
           code,
           timedOut,
+          timeoutReason,
           cancelled: runEntry.cancelled,
           leaseLost: runEntry.leaseLost,
           leaseLostReason: runEntry.leaseLostReason,
@@ -827,6 +859,14 @@ function classifyFailure({ timedOut = false, cancelled = false, leaseLost = fals
   if (r.includes('budget_exceeded') || r.includes('预算熔断')) return 'BUDGET_EXCEEDED';
   if (r.includes('verify')) return 'VERIFY_FAILED';
   if (r.includes('no_code_change') || r.includes('未检测到代码改动')) return 'NO_CODE_CHANGE';
+  // CLI 参数错误 / 命令不存在 / 旧版无效子命令属于确定性配置错误，禁止无效重试刷爆熔断器
+  if (
+    /(unexpected argument|unknown option|unrecognized option|invalid option|unknown command|command not found|ENOENT|usage:\s*agy\b)/i.test(
+      out
+    )
+  ) {
+    return 'CLI_CONFIG_ERROR';
+  }
   // 鉴权/密钥失效属于不可重试的确定性配置错误，必须快速熔断告警，避免空转 24 次
   if (
     /(unauthorized|invalid_api_key|invalid api key|authentication_error|api key not valid|401\s+unauthorized|403\s+forbidden|expired.*(?:token|key))/i.test(
@@ -851,9 +891,11 @@ function classifyFailure({ timedOut = false, cancelled = false, leaseLost = fals
   return 'CONTRACT_INVALID';
 }
 
-// 可自动重试的瞬态失败：额度耗尽 / 限流 / 网络 / 超时 / CLI 启动失败。
+// 可自动重试的瞬态失败：额度耗尽 / 限流 / 网络 / 超时 / 输出契约不合格。
 // AUTH_ERROR、BUDGET_EXCEEDED、POLICY_VIOLATION、LEASE_LOST 等均不在此列。
-const RETRYABLE_FAILURES = new Set(['MODEL_API_ERROR', 'CLI_TIMEOUT']);
+const RETRYABLE_FAILURES = new Set(['MODEL_API_ERROR', 'CLI_TIMEOUT', 'CONTRACT_INVALID']);
+// 按分类收敛重试次数：契约类问题重试几次即可，避免长时间空转
+const CATEGORY_MAX_RETRIES = { CLI_TIMEOUT: 4, CONTRACT_INVALID: 3 };
 
 // 重试退避：前几次快速探测，之后最长每小时一次，避免额度长时间未恢复时刷日志。
 const RETRY_BACKOFF_MINUTES = [2, 5, 10, 20, 30, 60];
@@ -864,12 +906,19 @@ function isRetryableFailure(category) {
   return RETRYABLE_FAILURES.has(String(category || ''));
 }
 
+/** 按失败分类计算实际可用重试次数（配置值只作为上限参考） */
+function maxRetriesFor(category, fallback) {
+  const base = Math.max(Number(fallback) || 1, 1);
+  const capped = CATEGORY_MAX_RETRIES[String(category || '')];
+  return capped ? Math.min(base, capped) : base;
+}
+
 function retryDelayMs(attempt, category) {
   if (isRetryableFailure(category)) {
     const idx = Math.min(Math.max(Number(attempt) || 1, 1), RETRY_BACKOFF_MINUTES.length) - 1;
     return RETRY_BACKOFF_MINUTES[idx] * 60 * 1000;
   }
-  if (['AUTH_ERROR', 'BUDGET_EXCEEDED', 'CANCELLED', 'POLICY_VIOLATION'].includes(String(category || ''))) {
+  if (['AUTH_ERROR', 'BUDGET_EXCEEDED', 'CANCELLED', 'POLICY_VIOLATION', 'CLI_CONFIG_ERROR'].includes(String(category || ''))) {
     return 0;
   }
   const idx = Math.min(Math.max(Number(attempt) || 1, 1), NON_RETRYABLE_COOLDOWN_MINUTES.length) - 1;
@@ -891,6 +940,7 @@ module.exports = {
   isRefusalOutput,
   classifyFailure,
   isRetryableFailure,
+  maxRetriesFor,
   retryDelayMs,
   RETRY_BACKOFF_MINUTES,
   NON_RETRYABLE_COOLDOWN_MINUTES

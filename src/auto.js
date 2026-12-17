@@ -18,6 +18,7 @@ const {
   isRefusalOutput,
   classifyFailure,
   isRetryableFailure,
+  maxRetriesFor,
   retryDelayMs
 } = require('./runner/executor');
 const { findSuggestedContext, formatSuggestedContext } = require('./runner/context_finder');
@@ -26,6 +27,7 @@ const { validateAnalysisOutput, buildAnalysisFormatRepairPrompt } = require('./r
 const { checkBudget, formatTokens } = require('./finops/tracker');
 const { recordProjectLesson, buildLessonsContextBlock } = require('./runner/lessons');
 const { buildModelChain, shouldFallbackToNextModel } = require('./runner/model_router');
+const { detectGitRepos } = require('./runner/worktree');
 const { redactSecrets } = require('./security/redactor');
 const { sendAlert } = require('./alerts');
 
@@ -158,6 +160,20 @@ function buildPrompt(cfg, demand, cardFile, assets = [], suggestedContext = null
   const correctionsText = formatCorrections(demand);
   const suggestedBlock = formatSuggestedContext(suggestedContext);
   const workspaceDir = (cfg.auto_analysis && cfg.auto_analysis.workspace) || cfg.workspace || '';
+  const workspaceAbs = workspaceDir ? path.resolve(workspaceDir) : '';
+  const detectedRepos =
+    workspaceAbs && fs.existsSync(workspaceAbs)
+      ? detectGitRepos(workspaceAbs, {
+          allowlist: (cfg.auto_implementation && cfg.auto_implementation.worktree_repos) || []
+        })
+      : [];
+  const repoLayoutDesc = workspaceAbs
+    ? `${workspaceAbs}${
+        detectedRepos.length
+          ? `（Git 仓库：${detectedRepos.map((r) => (r.relPath ? `${r.relPath}/` : '根目录')).join('、')}）`
+          : ''
+      }`
+    : '（未指定）';
   const lessonsBlock = buildLessonsContextBlock(cfg.name, workspaceDir, demand);
   const demandPayload = [
     `编号：${demand.code || `#${demand.id}`}`,
@@ -177,12 +193,19 @@ function buildPrompt(cfg, demand, cardFile, assets = [], suggestedContext = null
 
   return `你是 WePivot 项目的需求分析 Agent，以只读模式独立完成分析并直接输出结果。
 
+## 工作目录与仓库布局（先查真实源码）
+- 本地工作区根目录：${repoLayoutDesc}
+- 多仓库项目根目录可能只有子目录（如 api/、web/）包含业务代码：分析前**必须**使用文件检索工具进入各子仓库核对真实代码与字段定义，严禁未检查子目录就臆断「本机无源码」。
+
 ## 硬性约束
 - 必须独立完成分析，禁止向用户提问、禁止请求确认、禁止输出"请确认/需要您/无法执行/被拒绝/本回合禁止"之类的话。
 - 允许并必须使用只读工具：读文件、搜索代码（grep/glob）、打开下面列出的本地截图与附件、执行只读命令（git log/diff/read 类）。
 - 禁止写操作：不得修改/创建/删除任何项目文件，不得 git commit/push/切分支，不得发版。
 - 禁止调用平台开放接口与 wepivot_* MCP 工具（认领、提交、文档、工时全部由外部运行器负责）；任务卡片里出现的 \`wepivot_*\` 指令由运行器代为执行，你不需要也无法调用。
 - 分析必须基于真实代码和真实截图，不得臆造文件路径或不存在的接口；信息不足时按最合理方案推进，并在风险部分写明假设。
+- **一次做透需求核查要求**：
+  1. 在报告开头或改造点中输出「需求逐条对照」，逐句拆解用户原话与截图中的全部显性/隐性诉求（例如外发/厂内方式、状态变更入口、原因填写等），不得遗漏任何子项。
+  2. 涉及业务状态或字段改造时，必须一并排查**列表页、详情弹窗、新建/编辑表单、看板/排单、后端控制器/强参数/模型校验/联动同步逻辑**全链路，并在方案中写明中文枚举显示、名称防遮挡以及现有人工字段防覆盖保护。
 - 若存在「前序已实施修改记录」或「待验证补充意见」，说明该任务之前已实施过一轮：你必须先核对前面已修改的文件和当前代码现状，结合新补充的问题/截图做**增量分析与完善方案**，明确指出前序已改内容与本轮新增/修正点。
 - ${safeBlock.guardNote}
 
@@ -274,6 +297,8 @@ function runAgent(cfg, promptFile, demandId, opts = {}) {
     demandId,
     workspace: opts.workspace || auto.workspace || cfg.workspace || process.cwd(),
     timeoutMinutes: auto.timeout_minutes || 20,
+    timeoutMultiplier: auto.timeout_multiplier || 2,
+    idleTimeoutMinutes: auto.idle_timeout_minutes || 0,
     logPrefix: opts.log_prefix || 'auto',
     overrideModel: opts.overrideModel || auto.model || '',
     runId: opts.runId || '',
@@ -623,21 +648,22 @@ async function analyzeDemand(
         /* ignore */
       }
     }
-    // AUTH_ERROR / BUDGET_EXCEEDED 立即熔断并告警；瞬态失败走 retry_count，非瞬态失败也强制冷却退避防止 1 分钟后立刻空转
+    // AUTH_ERROR / BUDGET_EXCEEDED / CLI_CONFIG_ERROR 立即熔断并告警；瞬态失败走 retry_count，非瞬态失败也强制冷却退避防止 1 分钟后立刻空转
     const retryable = isRetryableFailure(category);
-    const immediateGiveUp = ['AUTH_ERROR', 'BUDGET_EXCEEDED', 'LEASE_LOST'].includes(category);
-    const retryExhausted = retryable && retryCount >= maxRetries;
+    const immediateGiveUp = ['AUTH_ERROR', 'BUDGET_EXCEEDED', 'LEASE_LOST', 'CLI_CONFIG_ERROR'].includes(category);
+    const effectiveMaxRetries = maxRetriesFor(category, maxRetries);
+    const retryExhausted = retryable && retryCount >= effectiveMaxRetries;
     const gaveUp = immediateGiveUp || (retryable ? retryExhausted : attempts >= 2);
     const retryDelay = !gaveUp ? retryDelayMs(retryable ? retryCount : attempts, category) : 0;
     const nextRetryAt = retryDelay ? new Date(Date.now() + retryDelay).toISOString() : '';
 
-    if (category === 'AUTH_ERROR') {
+    if (category === 'AUTH_ERROR' || category === 'CLI_CONFIG_ERROR') {
       sendAlert(cfg, {
         level: 'error',
-        title: 'WePivot Agent 鉴权失败（已熔断）',
-        message: `#${demand.id} 自动分析命中 AUTH_ERROR，请检查本地 CLI API Key / 登录态。`,
+        title: category === 'AUTH_ERROR' ? 'WePivot Agent 鉴权失败（已熔断）' : 'WePivot Agent CLI 配置错误（已熔断）',
+        message: `#${demand.id} 自动分析命中 ${category}，请检查本地 CLI 命令参数或登录态。`,
         demand_id: demand.id,
-        key: `auth-error:analysis:${cfg.name}`
+        key: `${category.toLowerCase()}:analysis:${cfg.name}`
       });
     }
 
@@ -647,7 +673,7 @@ async function analyzeDemand(
       failure_category: category,
       retryable,
       retry_count: retryCount,
-      max_retries: maxRetries,
+      max_retries: effectiveMaxRetries,
       next_retry_at: nextRetryAt,
       attempts,
       run_id: runId,
