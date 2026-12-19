@@ -101,7 +101,7 @@ function buildRolePrompt({ stage, role, demand, injectedKnowledge, diffArtifacts
     commonHeader.push(
       '## 你的唯一职责（QA 功能校验）',
       '1. 严格对照「已批准实施方案」「拟改造清单」与真实业务代码 Diff，重点核查：全入口功能闭环（列表/详情/编辑/看板）、Vue `v-if` 弹窗 `watch(..., { immediate: true })` 首次回显、中文枚举文案（禁止裸露英文枚举值）、看板名称防遮挡、既有人工字段防误覆盖、前后端接口强参数与事务一致性，并在当前工作区真实运行相关语法检查或单元测试。',
-      '2. 只关注真实代码功能完整性、边界条件与自动化测试通过情况；禁止对代码风格吹毛求疵。若因当前为无 GUI 浏览器环境无法进行页面手工点击验收，仅在 `checklist` 或 `summary` 中注明环境限制即可，不得仅因无浏览器环境而驳回已通过静态检查与代码核验的正确实现。',
+      '2. 只关注真实代码功能完整性、边界条件与自动化测试通过情况；禁止对代码风格吹毛求疵。若因当前为无 GUI 浏览器环境无法进行页面手工点击验收，仅在 `checklist` 或 `summary` 中注明环境限制即可，不得仅因无浏览器环境而驳回已通过静态检查与代码核验的正确实现。能在当前工作区自行验证或补齐的问题（如运行单测、静态检查、补齐边界校验）直接做掉再下结论，不要留待人工处理。',
       '3. 在回答末尾**必须**输出一个合法的 ```json 代码块，格式如下：',
       '```json',
       '{',
@@ -138,7 +138,8 @@ function buildRolePrompt({ stage, role, demand, injectedKnowledge, diffArtifacts
     commonHeader.push(
       '## 你的唯一职责（发版最终核验与确认）',
       '1. 核对 QA 验收结果、独立 Review 结论与 CI 状态均已通过，整理简明发版说明与回滚预案。',
-      '2. 在回答末尾**必须**输出一个合法的 ```json 代码块，格式如下：',
+      '2. QA 与 Review 均已通过且无阻塞门禁问题时，必须输出 `decision: "confirmed"`，不得仅因存在可选改进项或人工操作提示而拒绝并转人工；仅在存在未解决的阻塞问题时才输出 `rejected`。',
+      '3. 在回答末尾**必须**输出一个合法的 ```json 代码块，格式如下：',
       '```json',
       '{',
       '  "decision": "confirmed 或 rejected",',
@@ -199,6 +200,47 @@ function validateRoleContract(stage, parsed) {
     }
   }
   return '';
+}
+
+const ROLE_STAGE_MAX_ATTEMPTS = 2;
+const ROLE_RETRYABLE_FAILURES = new Set(['MODEL_API_ERROR', 'CLI_TIMEOUT']);
+
+function extractContractBlock(promptText) {
+  const matches = Array.from(String(promptText || '').matchAll(/```json\s*[\s\S]*?```/gi));
+  return matches.length ? matches[matches.length - 1][0] : '';
+}
+
+/** 输出缺少末尾 JSON 契约时，复用上一次输出结论做一次低成本的契约修复 */
+function buildContractRepairPrompt({ stage, role, contractError, previousOutput, originalPrompt }) {
+  const contract = extractContractBlock(originalPrompt);
+  const prev = String(previousOutput || '').trim();
+  const lines = [
+    `# 输出契约修复（角色：${role} / 阶段：${stage}）`,
+    '',
+    `上一次执行未产出合规的末尾 JSON 契约：${contractError}`,
+    '请仅输出一个合法的 ```json 代码块，不要输出其他内容；字段必须完整、取值必须符合契约。'
+  ];
+  if (contract) {
+    lines.push('', '要求的 JSON 契约格式：', contract);
+  }
+  if (prev.length >= 80) {
+    lines.push('', '## 上一次输出摘录（据此补全最终 JSON 结论）', prev.slice(-5000));
+  }
+  return lines.join('\n');
+}
+
+/** 阶段失败后释放认领锁，避免后续重试因 409 被锁到租约过期才卡住 */
+async function releaseStageClaim(roleApi, cfg, demandId, stage, role, log, reason) {
+  if (!['qa_verify', 'review', 'merge_deploy'].includes(stage)) return;
+  try {
+    await roleApi.release(
+      demandId,
+      `[${role}/${stage}] 阶段执行失败，释放认领锁等待自动重试：${String(reason || '').slice(0, 150)}`
+    );
+    log(`#${demandId} [${role}/${stage}] 已释放阶段认领锁`);
+  } catch (err) {
+    log(`#${demandId} [${role}/${stage}] 释放阶段认领锁失败：${err.message}`);
+  }
 }
 
 /**
@@ -307,6 +349,20 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
           checklist: [{ item: '分支业务代码变更检查', passed: false }],
           issues: [{ file: 'git-branch', detail: emptyReason }]
         }).catch(() => null);
+      } else if (stage === 'review') {
+        // Review 遇到空分支时同样走 rejected 打回编码自愈，而不是只报失败把阶段卡在锁里
+        submitResult = await roleApi.submitReview(demandId, {
+          security_checks: {
+            uid_from_session: true,
+            auth_middleware: true,
+            sql_parameterized: true,
+            no_hardcoded_secrets: true,
+            input_boundary_validated: true,
+            resource_ownership_checked: true
+          },
+          blocking_issues: [{ file: 'git-branch', summary: emptyReason }],
+          suggestions: []
+        }).catch(() => null);
       }
       await roleApi.reportRun({
         run_id: runId,
@@ -327,49 +383,107 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         started_at: startedAtIso,
         finished_at: new Date().toISOString()
       }).catch(() => {});
+      if (!submitResult) {
+        await releaseStageClaim(roleApi, cfg, demandId, stage, role, log, emptyReason);
+      }
       return { ok: false, failure_category: 'EMPTY_CODE_DIFF', error: emptyReason, result: submitResult };
     }
 
-    // 4. 组装 Prompt 并拉起角色专属 CLI
+    // 4. 组装 Prompt 并拉起角色专属 CLI（契约缺失或瞬时失败时在同一轮内自动修复/重试）
     const promptText = buildRolePrompt({ stage, role, demand, injectedKnowledge, diffArtifacts, mention });
     const promptFile = runtimePromptPath(cfg, demandId, `${role}-${stage}-`);
     fs.writeFileSync(promptFile, promptText, 'utf8');
 
-    log(`#${demandId} [${role}/${stage}] 启动本地 CLI：${roleCfg.agent || agentMeta.agent}（model=${modelName}）`);
-    const execRes = await executeAgentCli(cfg, {
-      command: roleCfg.command,
-      promptText,
-      promptFile,
-      demandId,
-      workspace: workDir,
-      timeoutMinutes: roleCfg.timeout_minutes || 15,
-      timeoutMultiplier: roleCfg.timeout_multiplier || 2,
-      idleTimeoutMinutes: roleCfg.idle_timeout_minutes || 10,
-      logPrefix: `${role}-${stage}`,
-      overrideModel: overrideModel || roleCfg.model || '',
-      runId,
-      stage,
-      readOnly: ['review', 'distill'].includes(stage),
-      onLogChunk: async (lines) => {
-        await roleApi.pushRunLogs(runId, { lines });
-      },
-      onHeartbeat: async () => {
-        if (['qa_verify', 'review', 'merge_deploy'].includes(stage)) {
-          await roleApi.renewLease(demandId, { stage, extend_minutes: 15 });
-        }
-      }
-    });
+    let execRes = null;
+    let parsed = {};
+    let lastFailureCategory = '';
+    let lastErrorSnippet = '';
+    let contractError = '';
+    let usedAttempts = 0;
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalDurationMs = 0;
 
-    if (execRes.code !== 0 || execRes.timedOut || execRes.cancelled || execRes.leaseLost) {
-      const cat = classifyFailure(execRes);
-      const snippet = extractErrorSnippet(execRes.output);
-      if (cat === 'CLI_CONFIG_ERROR' || cat === 'AUTH_ERROR') {
+    for (let attempt = 1; attempt <= ROLE_STAGE_MAX_ATTEMPTS; attempt += 1) {
+      usedAttempts = attempt;
+      const prevOutput = String((execRes && execRes.output) || '');
+      const useContractRepair = attempt > 1 && Boolean(contractError);
+      const attemptPrompt = useContractRepair
+        ? buildContractRepairPrompt({ stage, role, contractError, previousOutput: prevOutput, originalPrompt: promptText })
+        : promptText;
+      fs.writeFileSync(promptFile, attemptPrompt, 'utf8');
+      log(
+        `#${demandId} [${role}/${stage}] 启动本地 CLI：${roleCfg.agent || agentMeta.agent}（model=${modelName}）${
+          attempt > 1 ? (useContractRepair ? '（契约自愈重试）' : '（瞬时失败重试）') : ''
+        }`
+      );
+      execRes = await executeAgentCli(cfg, {
+        command: roleCfg.command,
+        promptText: attemptPrompt,
+        promptFile,
+        demandId,
+        workspace: workDir,
+        timeoutMinutes: roleCfg.timeout_minutes || 15,
+        timeoutMultiplier: roleCfg.timeout_multiplier || 2,
+        idleTimeoutMinutes: roleCfg.idle_timeout_minutes || 10,
+        logPrefix: `${role}-${stage}${attempt > 1 ? `-retry${attempt - 1}` : ''}`,
+        overrideModel: overrideModel || roleCfg.model || '',
+        runId,
+        stage,
+        readOnly: ['review', 'distill'].includes(stage),
+        onLogChunk: async (lines) => {
+          await roleApi.pushRunLogs(runId, { lines });
+        },
+        onHeartbeat: async () => {
+          if (['qa_verify', 'review', 'merge_deploy'].includes(stage)) {
+            await roleApi.renewLease(demandId, { stage, extend_minutes: 15 });
+          }
+        }
+      });
+      totalDurationMs += Number(execRes.durationMs) || 0;
+      totalInputTokens += (execRes.usage && execRes.usage.input_tokens) || 0;
+      totalOutputTokens += (execRes.usage && execRes.usage.output_tokens) || 0;
+
+      if (execRes.code !== 0 || execRes.timedOut || execRes.cancelled || execRes.leaseLost) {
+        const cat = classifyFailure(execRes);
+        const snippet = extractErrorSnippet(execRes.output);
+        lastFailureCategory = cat;
+        lastErrorSnippet = snippet || `exit=${execRes.code}`;
+        if (attempt < ROLE_STAGE_MAX_ATTEMPTS && ROLE_RETRYABLE_FAILURES.has(cat)) {
+          log(`#${demandId} [${role}/${stage}] CLI 执行失败（${cat}），自动重试一次`);
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
+        }
+        break;
+      }
+
+      const candidate = parseStructuredJson(execRes.output) || {};
+      const error = validateRoleContract(stage, candidate);
+      if (!error) {
+        parsed = candidate;
+        contractError = '';
+        lastFailureCategory = '';
+        lastErrorSnippet = '';
+        break;
+      }
+      contractError = error;
+      lastFailureCategory = 'CONTRACT_INVALID';
+      lastErrorSnippet = error;
+      if (attempt < ROLE_STAGE_MAX_ATTEMPTS) {
+        log(`#${demandId} [${role}/${stage}] 输出契约不合规（${error}），自动修复契约后重试`);
+        continue;
+      }
+    }
+
+    if (lastFailureCategory) {
+      const lastAgentMeta = (execRes && execRes.agent) || agentMeta;
+      if (lastFailureCategory === 'CLI_CONFIG_ERROR' || lastFailureCategory === 'AUTH_ERROR') {
         sendAlert(cfg, {
           level: 'error',
-          title: `[${role}] ${cat === 'AUTH_ERROR' ? '鉴权失败' : '本地 CLI 配置错误'}`,
-          message: `#${demandId} [${role}/${stage}] ${snippet || `exit=${execRes.code}`}`.slice(0, 220),
+          title: `[${role}] ${lastFailureCategory === 'AUTH_ERROR' ? '鉴权失败' : '本地 CLI 配置错误'}`,
+          message: `#${demandId} [${role}/${stage}] ${lastErrorSnippet || 'CLI 配置异常'}`.slice(0, 220),
           demand_id: Number(demandId),
-          key: `${cat.toLowerCase()}:${role}:${cfg.name}`
+          key: `${lastFailureCategory.toLowerCase()}:${role}:${cfg.name}`
         });
       }
       await roleApi.reportRun({
@@ -380,48 +494,22 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         stage,
         agent_role: role,
         status: 'failed',
-        attempt: 1,
-        model: execRes.model || modelName,
-        duration_ms: execRes.durationMs,
-        input_tokens: (execRes.usage && execRes.usage.input_tokens) || 0,
-        output_tokens: (execRes.usage && execRes.usage.output_tokens) || 0,
-        ...toReportFields({ ...execRes.agent, agent: roleCfg.agent || (execRes.agent && execRes.agent.agent) }),
-        failure_category: cat,
-        error_snippet: snippet,
+        attempt: usedAttempts,
+        model: (execRes && execRes.model) || modelName,
+        duration_ms: totalDurationMs,
+        input_tokens: totalInputTokens,
+        output_tokens: totalOutputTokens,
+        ...toReportFields({ ...lastAgentMeta, agent: roleCfg.agent || (lastAgentMeta && lastAgentMeta.agent) }),
+        failure_category: lastFailureCategory,
+        error_snippet: lastErrorSnippet,
         started_at: startedAtIso,
         finished_at: new Date().toISOString()
       }).catch(() => {});
-      return { ok: false, failure_category: cat, error: snippet || `exit=${execRes.code}` };
+      await releaseStageClaim(roleApi, cfg, demandId, stage, role, log, lastErrorSnippet);
+      return { ok: false, failure_category: lastFailureCategory, error: lastErrorSnippet };
     }
 
     // 5. 解析结构化 JSON 并提交对应后端接口
-    const parsed = parseStructuredJson(execRes.output) || {};
-    const contractError = validateRoleContract(stage, parsed);
-    if (contractError) {
-      log(`#${demandId} [${role}/${stage}] 输出契约不合规：${contractError}`);
-      await roleApi
-        .reportRun({
-          run_id: runId,
-          project_uuid: cfg.project_uuid || demand.project_uuid || '',
-          demand_id: Number(demandId),
-          node_id: getNodeId(),
-          stage,
-          agent_role: role,
-          status: 'failed',
-          attempt: 1,
-          model: execRes.model || modelName,
-          duration_ms: execRes.durationMs,
-          input_tokens: (execRes.usage && execRes.usage.input_tokens) || 0,
-          output_tokens: (execRes.usage && execRes.usage.output_tokens) || 0,
-          ...toReportFields({ ...execRes.agent, agent: roleCfg.agent || (execRes.agent && execRes.agent.agent) }),
-          failure_category: 'CONTRACT_INVALID',
-          error_snippet: contractError,
-          started_at: startedAtIso,
-          finished_at: new Date().toISOString()
-        })
-        .catch(() => {});
-      return { ok: false, failure_category: 'CONTRACT_INVALID', error: contractError };
-    }
     let submitResult = null;
 
     if (stage === 'qa_verify') {
@@ -482,17 +570,17 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
       stage,
       agent_role: role,
       status: 'succeeded',
-      attempt: 1,
+      attempt: usedAttempts,
       model: execRes.model || modelName,
-      duration_ms: execRes.durationMs,
-      input_tokens: (execRes.usage && execRes.usage.input_tokens) || 0,
-      output_tokens: (execRes.usage && execRes.usage.output_tokens) || 0,
-      ...toReportFields({ ...execRes.agent, agent: roleCfg.agent || (execRes.agent && execRes.agent.agent) }),
+      duration_ms: totalDurationMs,
+      input_tokens: totalInputTokens,
+      output_tokens: totalOutputTokens,
+      ...toReportFields({ ...(execRes.agent || agentMeta), agent: roleCfg.agent || (execRes.agent && execRes.agent.agent) }),
       started_at: startedAtIso,
       finished_at: new Date().toISOString()
     }).catch(() => {});
 
-    log(`#${demandId} [${role}/${stage}] 执行完成（${Math.round(execRes.durationMs / 1000)}s）`);
+    log(`#${demandId} [${role}/${stage}] 执行完成（${Math.round(totalDurationMs / 1000)}s，尝试 ${usedAttempts} 次）`);
     return { ok: true, runId, result: submitResult };
   } finally {
     if (sandbox && sandbox.enabled && ['merge_deploy', 'distill'].includes(stage)) {

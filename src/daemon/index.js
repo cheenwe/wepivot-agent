@@ -88,6 +88,7 @@ function createProfileWorker(cfg, gate) {
   const implPending = new Set();
   const roleStagePending = new Set();
   const roleStageCooldown = new Map();
+  const roleStageFailures = new Map();
   const roleSkipLogged = new Set();
   const ROLE_STAGE_COOLDOWN_MS = 60 * 1000;
   const budgetReportedToday = new Set();
@@ -316,19 +317,23 @@ function createProfileWorker(cfg, gate) {
               }
               saveState(cfg.name, state);
             }
+            roleStageFailures.delete(key);
             roleStageCooldown.set(key, Date.now() + ROLE_STAGE_COOLDOWN_MS);
             log(`#${demandId} [${role}/${stage}] 多角色阶段执行完成`);
           } else if (out && out.skipped) {
             roleStageCooldown.set(key, Date.now() + ROLE_STAGE_COOLDOWN_MS);
           } else if (out) {
             const isConfigOrAuthErr = ['CLI_CONFIG_ERROR', 'AUTH_ERROR'].includes(String(out.failure_category || ''));
-            roleStageCooldown.set(
-              key,
-              Date.now() + (isConfigOrAuthErr ? 30 * 60 * 1000 : Math.floor(ROLE_STAGE_COOLDOWN_MS / 2))
-            );
+            const failures = (roleStageFailures.get(key) || 0) + 1;
+            roleStageFailures.set(key, failures);
+            // 连续失败做指数退避（1/2/4/8/16 分钟，封顶 30 分钟），避免短时间内刷出多次失败触发平台熔断
+            const backoffMs = isConfigOrAuthErr
+              ? 30 * 60 * 1000
+              : Math.min(30 * 60 * 1000, ROLE_STAGE_COOLDOWN_MS * Math.pow(2, failures - 1));
+            roleStageCooldown.set(key, Date.now() + backoffMs);
             log(
-              `#${demandId} [${role}/${stage}] 执行失败（${out.failure_category || out.error || 'unknown'}）${
-                isConfigOrAuthErr ? '，已冷却 30 分钟等待修复配置' : ''
+              `#${demandId} [${role}/${stage}] 执行失败（${out.failure_category || out.error || 'unknown'}，连续第 ${failures} 次），${
+                isConfigOrAuthErr ? '已冷却 30 分钟等待修复配置' : `冷却 ${Math.round(backoffMs / 60000)} 分钟后重试`
               }`
             );
             sendAlert(cfg, {
@@ -340,8 +345,11 @@ function createProfileWorker(cfg, gate) {
             });
           }
         } catch (err) {
-          roleStageCooldown.set(key, Date.now() + Math.floor(ROLE_STAGE_COOLDOWN_MS / 2));
-          log(`#${demandId} [${role}/${stage}] 调度异常：${err.message}`);
+          const failures = (roleStageFailures.get(key) || 0) + 1;
+          roleStageFailures.set(key, failures);
+          const backoffMs = Math.min(30 * 60 * 1000, ROLE_STAGE_COOLDOWN_MS * Math.pow(2, failures - 1));
+          roleStageCooldown.set(key, Date.now() + backoffMs);
+          log(`#${demandId} [${role}/${stage}] 调度异常（连续第 ${failures} 次）：${err.message}`);
         } finally {
           roleStagePending.delete(key);
         }
