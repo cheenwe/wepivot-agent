@@ -77,6 +77,85 @@ function getGlobalSemaphore(maxConcurrent = 3) {
   return sharedSemaphore;
 }
 
+/**
+ * 公平并发闸门：全局总上限 + 每项目独立上限。
+ * - 所有连接共享一个实例，避免单个项目占满全部槽位饿死其它项目（FIFO 但跳过已达项目上限的排队项）
+ * - 项目上限可由 profile 的 max_concurrent_per_project 覆盖，0 表示继承全局默认
+ */
+class FairConcurrencyGate {
+  constructor({ globalMax = 5, perProfileMax = 2 } = {}) {
+    this.globalMax = Math.max(Number(globalMax) || 1, 1);
+    this.perProfileMax = Math.max(Number(perProfileMax) || 1, 1);
+    this.active = 0;
+    this.perProfileActive = new Map();
+    this.waiters = [];
+  }
+
+  setLimits({ globalMax, perProfileMax } = {}) {
+    if (Number(globalMax) > 0) this.globalMax = Math.max(Number(globalMax), 1);
+    if (Number(perProfileMax) > 0) this.perProfileMax = Math.max(Number(perProfileMax), 1);
+    this._drain();
+  }
+
+  /** 排队执行；profileLimit > 0 时作为该项目的专用上限 */
+  run(profile, profileLimit, fn) {
+    return new Promise((resolve, reject) => {
+      this.waiters.push({
+        profile: String(profile || 'default'),
+        limit: Number(profileLimit) > 0 ? Number(profileLimit) : this.perProfileMax,
+        fn,
+        resolve,
+        reject
+      });
+      this._drain();
+    });
+  }
+
+  stats() {
+    return {
+      globalMax: this.globalMax,
+      perProfileMax: this.perProfileMax,
+      active: this.active,
+      queued: this.waiters.length,
+      perProfile: Object.fromEntries(this.perProfileActive)
+    };
+  }
+
+  _drain() {
+    let i = 0;
+    while (i < this.waiters.length && this.active < this.globalMax) {
+      const item = this.waiters[i];
+      const running = this.perProfileActive.get(item.profile) || 0;
+      if (running >= item.limit) {
+        i += 1;
+        continue;
+      }
+      this.waiters.splice(i, 1);
+      this.active += 1;
+      this.perProfileActive.set(item.profile, running + 1);
+      const release = () => {
+        this.active = Math.max(0, this.active - 1);
+        const left = (this.perProfileActive.get(item.profile) || 1) - 1;
+        if (left > 0) this.perProfileActive.set(item.profile, left);
+        else this.perProfileActive.delete(item.profile);
+        this._drain();
+      };
+      Promise.resolve()
+        .then(() => item.fn())
+        .then(
+          (value) => {
+            release();
+            item.resolve(value);
+          },
+          (err) => {
+            release();
+            item.reject(err);
+          }
+        );
+    }
+  }
+}
+
 function getRuntimePaths(profile) {
   const safe = safeProfileFilename(profile);
   const dir = path.join(RUNTIME_DIR, safe);
@@ -138,6 +217,7 @@ function generateRunId() {
 
 module.exports = {
   Semaphore,
+  FairConcurrencyGate,
   getGlobalSemaphore,
   getRuntimePaths,
   ensureRuntimeDirs,

@@ -12,7 +12,7 @@ const { ensureDir } = require('../config/loader');
 const { getRuntimePaths } = require('../daemon/scheduler');
 const { redactSecrets } = require('../security/redactor');
 
-const MAX_DIFF_PATCH_BYTES = 64 * 1024;
+const MAX_DIFF_PATCH_BYTES = 16 * 1024;
 
 function runGit(cwd, args, opts = {}) {
   return execFileSync('git', args, {

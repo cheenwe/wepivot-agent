@@ -968,6 +968,22 @@ async function implementDemand(
               : '，等待下次同步重试'
         }，已释放，日志：${result.logFile}`
       );
+      // 失败/超时也先落一次 WIP 提交，避免 worktree 清理后整轮改动丢失，下一轮可在该分支上增量续跑
+      if (sandbox.enabled && !result.cancelled && !result.leaseLost) {
+        try {
+          const wip = sandbox.commitAndPush({
+            message: `chore(wepivot): #${demand.id} WIP 保留未完成改动（待续跑）`,
+            autoPush: false
+          });
+          if (wip.committed) {
+            log(
+              `#${demand.id} 已提交 WIP 保留本轮改动：${wip.committedRepos.map((r) => r.relPath).join('、')}（分支 ${wip.committedRepos[0] && wip.committedRepos[0].branch}）`
+            );
+          }
+        } catch (err) {
+          log(`#${demand.id} WIP 提交失败（改动可能丢失）：${String(err.message || '').split('\n')[0]}`);
+        }
+      }
       return {
         ok: false,
         reason: 'not_compliant',
@@ -1205,38 +1221,61 @@ async function implementDemand(
 
     const fileCount = changed.length || parsed.files_changed.length;
     const totalTests = parsed.tests.length + verify.length;
+    const completePayload = {
+      implementation_summary: safeSummary,
+      public_note: safePublicNote(redactSecrets(parsed.public_note)),
+      actual_hours: parsed.actual_hours,
+      work_log_note: safeSummary.slice(0, 160),
+      internal_note: `自动实施完成：改动 ${fileCount} 个文件，测试 ${totalTests} 项通过${
+        repairRound ? `（自愈 ${repairRound} 轮）` : ''
+      }${timeoutAccepted ? '（执行超时但契约完整且验证通过）' : ''}${sandbox.branch ? `，分支 ${sandbox.branch}` : ''}${
+        prUrl ? `，MR/PR ${prUrl}` : ''
+      }`,
+      artifacts: {
+        branch: sandbox.branch || undefined,
+        pushed: gitOutcome.pushed || false,
+        pr_url: prUrl || undefined,
+        diff_stat: diffArtifacts.diff_stat || undefined,
+        diff_patch: diffArtifacts.diff_patch || undefined,
+        added_lines: diffArtifacts.added_lines || 0,
+        deleted_lines: diffArtifacts.deleted_lines || 0,
+        files_changed: changed.length ? changed : parsed.files_changed,
+        tests: [
+          ...parsed.tests.map((t) => ({ ...t, detail: redactSecrets(t.detail) })),
+          ...verify.map(({ full_output: _f, ...rest }) => ({ ...rest, detail: redactSecrets(rest.detail) }))
+        ],
+        agent: agentMeta.agent,
+        agent_version: agentMeta.agent_version,
+        credits_used: Number(agentMeta.credits_used) || 0
+      },
+      agent_name: agentMeta.agent_label
+        ? `${cfg.label || cfg.name}（${agentMeta.agent_label}）`
+        : cfg.label || cfg.name
+    };
     try {
-      await api.completeImplementation(demand.id, {
-        implementation_summary: safeSummary,
-        public_note: safePublicNote(redactSecrets(parsed.public_note)),
-        actual_hours: parsed.actual_hours,
-        work_log_note: safeSummary.slice(0, 160),
-        internal_note: `自动实施完成：改动 ${fileCount} 个文件，测试 ${totalTests} 项通过${
-          repairRound ? `（自愈 ${repairRound} 轮）` : ''
-        }${timeoutAccepted ? '（执行超时但契约完整且验证通过）' : ''}${sandbox.branch ? `，分支 ${sandbox.branch}` : ''}${
-          prUrl ? `，MR/PR ${prUrl}` : ''
-        }`,
-        artifacts: {
-          branch: sandbox.branch || undefined,
-          pushed: gitOutcome.pushed || false,
-          pr_url: prUrl || undefined,
-          diff_stat: diffArtifacts.diff_stat || undefined,
-          diff_patch: diffArtifacts.diff_patch || undefined,
-          added_lines: diffArtifacts.added_lines || 0,
-          deleted_lines: diffArtifacts.deleted_lines || 0,
-          files_changed: changed.length ? changed : parsed.files_changed,
-          tests: [
-            ...parsed.tests.map((t) => ({ ...t, detail: redactSecrets(t.detail) })),
-            ...verify.map(({ full_output: _f, ...rest }) => ({ ...rest, detail: redactSecrets(rest.detail) }))
-          ],
-          agent: agentMeta.agent,
-          agent_version: agentMeta.agent_version,
-          credits_used: Number(agentMeta.credits_used) || 0
-        },
-        agent_name: agentMeta.agent_label
-          ? `${cfg.label || cfg.name}（${agentMeta.agent_label}）`
-          : cfg.label || cfg.name
-      });
+      try {
+        await api.completeImplementation(demand.id, completePayload);
+      } catch (completeErr) {
+        // 平台对超长 artifacts（diff_patch 等）可能直接 500：降级为精简 payload 再回传一次，避免完成结果丢失
+        const status = Number(completeErr && completeErr.status) || 0;
+        const recoverable = status >= 500 || /Internal Server Error|Data too long|payload too large/i.test(String(completeErr.message || ''));
+        if (!recoverable) throw completeErr;
+        log(`#${demand.id} 实施结果回传失败（${completeErr.message}），剔除 diff_patch 等大字段后重试`);
+        const slim = {
+          ...completePayload,
+          artifacts: {
+            ...completePayload.artifacts,
+            diff_patch: undefined,
+            diff_stat: String(completePayload.artifacts.diff_stat || '').slice(0, 4000),
+            files_changed: (completePayload.artifacts.files_changed || []).slice(0, 300),
+            tests: (completePayload.artifacts.tests || []).map((t) => ({
+              ...t,
+              detail: String(t.detail || '').slice(0, 500)
+            }))
+          }
+        };
+        await api.completeImplementation(demand.id, slim);
+      }
     } catch (err) {
       try {
         await api.release(demand.id, `实施已完成但回传失败（${err.message}），已释放待重试`);

@@ -82,6 +82,7 @@ const DEFAULT_PIPELINE_ROLES = {
 const SHARED_DEFAULTS = {
   default_profile: '',
   max_concurrent_agents: 3,
+  max_concurrent_per_project: 2,
   daily_max_tokens: 0,
   daily_budget_usd: 0,
   editor: '',
@@ -141,6 +142,8 @@ function newProfile(name, seed = {}) {
     workspace: workspace ? expandHome(workspace) : '',
     base_branch: seed.base_branch || '',
     max_tokens_per_task: Number(seed.max_tokens_per_task) > 0 ? Number(seed.max_tokens_per_task) : 0,
+    max_concurrent_per_project:
+      Number(seed.max_concurrent_per_project) > 0 ? Number(seed.max_concurrent_per_project) : 0,
     inbox_dir: seed.inbox_dir ? expandHome(seed.inbox_dir) : defaultInbox,
     dispatch: deepMerge({ command: '', open_editor: '' }, seed.dispatch || {}),
     auto_analysis: deepMerge(AUTO_DEFAULTS, seed.auto_analysis || {}),
@@ -198,6 +201,8 @@ function loadGlobalConfig() {
   const merged = deepMerge(SHARED_DEFAULTS, {
     default_profile: raw.default_profile,
     max_concurrent_agents: Number(raw.max_concurrent_agents) > 0 ? Number(raw.max_concurrent_agents) : 3,
+    max_concurrent_per_project:
+      Number(raw.max_concurrent_per_project) > 0 ? Number(raw.max_concurrent_per_project) : 2,
     daily_max_tokens: Number(raw.daily_max_tokens) > 0 ? Number(raw.daily_max_tokens) : 0,
     daily_budget_usd: Number(raw.daily_budget_usd) > 0 ? Number(raw.daily_budget_usd) : 0,
     editor: raw.editor,
@@ -213,6 +218,8 @@ function saveGlobalConfig(globalCfg) {
   const clean = {
     default_profile: globalCfg.default_profile || '',
     max_concurrent_agents: Number(globalCfg.max_concurrent_agents) > 0 ? Number(globalCfg.max_concurrent_agents) : 3,
+    max_concurrent_per_project:
+      Number(globalCfg.max_concurrent_per_project) > 0 ? Number(globalCfg.max_concurrent_per_project) : 2,
     daily_max_tokens: Number(globalCfg.daily_max_tokens) > 0 ? Number(globalCfg.daily_max_tokens) : 0,
     daily_budget_usd: Number(globalCfg.daily_budget_usd) > 0 ? Number(globalCfg.daily_budget_usd) : 0,
     editor: globalCfg.editor || '',

@@ -853,6 +853,8 @@ function classifyFailure({ timedOut = false, cancelled = false, leaseLost = fals
   if (cancelled) return 'CANCELLED';
   if (leaseLost) return 'LEASE_LOST';
   if (timedOut) return 'CLI_TIMEOUT';
+  // 进程被 SIGTERM/SIGINT 外部中断（停止守护进程、重启、系统回收）不属于鉴权失败，按可重试瞬态错误处理
+  if (code === 143 || code === 130) return 'MODEL_API_ERROR';
   const r = String(reason || '').toLowerCase();
   const out = String(output || '');
   if (r.includes('policy_violation') || r.includes('策略门禁')) return 'POLICY_VIOLATION';

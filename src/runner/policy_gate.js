@@ -157,6 +157,23 @@ function collectRepoDiffInfo(repoDir, relPrefix = '') {
 }
 
 /**
+ * 剔除测试文件段落后再做明文密钥扫描：
+ * 测试用例里的 password: "Password1!" 等固定假数据不应阻断自动提交。
+ */
+function stripTestFileSections(diffText) {
+  const out = [];
+  let keep = true;
+  for (const line of String(diffText || '').split('\n')) {
+    if (line.startsWith('+++ b/')) {
+      const rel = line.slice(6);
+      keep = !(/(^|\/)(test|spec|tests|__tests__)\//i.test(rel) || /\.(test|spec)\.[a-z]+$/i.test(rel));
+    }
+    if (keep) out.push(line);
+  }
+  return out.join('\n');
+}
+
+/**
  * 对当前 worktree/工作目录的改动执行确定性策略门禁校验
  * @returns {{ ok: boolean, violations: string[], stats: { files: number, added: number, deleted: number } }}
  */
@@ -204,7 +221,7 @@ function evaluatePolicyGate({ entries = [], workspace = '', cfg = {}, demand = n
 
   // 3. 新增代码明文密钥扫描（仅扫描新增行 + 未跟踪文件）
   if (policy.block_secrets && combinedDiff) {
-    const addedOnly = combinedDiff
+    const addedOnly = stripTestFileSections(combinedDiff)
       .split(/\r?\n/)
       .filter((line) => line.startsWith('+') && !line.startsWith('+++'))
       .join('\n');

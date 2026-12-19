@@ -79,6 +79,7 @@ function help() {
   wepivot auto --implementation on|off [--impl-cli <agy|antigravity|cursor-agent|claude|codex>] [--impl-command "<cmd>"] [--impl-workspace <dir>]
   wepivot auto --on --cli <agy|antigravity|cursor-agent|claude|codex>   切换自动执行所用的 Agent CLI
                [--impl-timeout <分钟>] [--impl-max-attempts <次数>] [--impl-verify "<cmd1>;;<cmd2>"]
+               [--max-concurrent <全局总并发>] [--max-concurrent-per-project <单项目并发>]
                                              自动实施（真实改代码，默认关闭）
   wepivot implement --id <id> [--cli <agy|antigravity|cursor-agent|claude|codex>] [--model <m>] [--workspace <dir>]
                                              对单条已批准需求立即执行一次实施（支持直接指定 Antigravity / agy）
@@ -264,12 +265,16 @@ async function cmdInit(flags) {
 async function cmdConfig(flags) {
   if (
     flags['max-concurrent'] ||
+    flags['max-concurrent-per-project'] ||
     flags.editor ||
     flags['daily-max-tokens'] !== undefined ||
     flags['daily-budget-usd'] !== undefined
   ) {
     const g = loadGlobalConfig();
     if (flags['max-concurrent']) g.max_concurrent_agents = Math.max(Number(flags['max-concurrent']) || 3, 1);
+    if (flags['max-concurrent-per-project']) {
+      g.max_concurrent_per_project = Math.max(Number(flags['max-concurrent-per-project']) || 2, 1);
+    }
     if (flags.editor) g.editor = String(flags.editor);
     if (flags['daily-max-tokens'] !== undefined) g.daily_max_tokens = Math.max(Number(flags['daily-max-tokens']) || 0, 0);
     if (flags['daily-budget-usd'] !== undefined) g.daily_budget_usd = Math.max(Number(flags['daily-budget-usd']) || 0, 0);
@@ -553,8 +558,11 @@ async function cmdAuto(flags) {  const cfg = requireConfig(loadCfg(flags));
   if (flags['max-concurrent']) {
     raw.max_concurrent_agents = Math.max(Number(flags['max-concurrent']) || 3, 1);
   }
+  if (flags['max-concurrent-per-project']) {
+    raw.max_concurrent_per_project = Math.max(Number(flags['max-concurrent-per-project']) || 2, 1);
+  }
 
-  if (flags.on || flags.off || flags.command || flags.workspace || flags.model || flags.timeout || flags['max-concurrent'] || flags.cli || implTouched) {
+  if (flags.on || flags.off || flags.command || flags.workspace || flags.model || flags.timeout || flags['max-concurrent'] || flags['max-concurrent-per-project'] || flags.cli || implTouched) {
     if (flags.on) auto.enabled = true;
     if (flags.off) auto.enabled = false;
     if (flags.command) auto.command = String(flags.command);
@@ -619,6 +627,7 @@ async function cmdAuto(flags) {  const cfg = requireConfig(loadCfg(flags));
     profile.auto_implementation = impl;
     saveRaw(raw);
     console.log(`[${cfg.name}] 全局最大并行 Agent 数：${raw.max_concurrent_agents || 3}`);
+    console.log(`[${cfg.name}] 单项目最大并行 Agent 数：${raw.max_concurrent_per_project || 2}`);
     console.log(`[${cfg.name}] 自动分析：${auto.enabled ? '已开启' : '已关闭'}`);
     if (auto.command) console.log(`  命令：${auto.command}`);
     if (auto.model) console.log(`  模型：${auto.model}`);
@@ -820,6 +829,9 @@ function cmdStatus(flags) {
     `  预算状态：${finops.budget_status}${finops.budget_reason ? ` — ${finops.budget_reason}` : ''}`
   );
   console.log(`  自动分析：${cfg.auto_analysis && cfg.auto_analysis.enabled ? '已开启' : '未开启'}`);
+  console.log(
+    `  并发上限：全局 ${cfg.max_concurrent_agents || 3} / 单项目 ${cfg.max_concurrent_per_project || 2}`
+  );
   console.log(
     `  自动实施：${cfg.auto_implementation && cfg.auto_implementation.enabled ? '已开启' : '未开启'}${
       cfg.auto_implementation && cfg.auto_implementation.workspace

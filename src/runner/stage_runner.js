@@ -397,15 +397,23 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         deploy_url: parsed.deploy_url || ''
       });
     } else if (stage === 'distill') {
-      submitResult = await roleApi.distillKnowledge({
-        demand_id: Number(demandId),
+      // 平台契约：POST /knowledge/distill 必须携带 assets[]（仅有 demand_id/title 会被 422「assets 不能为空」拒绝）
+      const distillAsset = {
         title: parsed.title || `${demand.code || `#${demandId}`} 交付经验沉淀`,
         category: parsed.category || 'pitfall',
         scope_level: parsed.scope_level || 'engineering',
         knowledge_dim: parsed.knowledge_dim || 'experience',
         summary: parsed.summary || '交付完成后自动蒸馏沉淀',
-        content_markdown: parsed.content_markdown || execRes.output.slice(0, 4000),
-        confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0.8
+        content_markdown: parsed.content_markdown || String(execRes.output || '').slice(0, 4000),
+        confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0.8,
+        tags: ['auto_distill', 'role_stage']
+      };
+      submitResult = await roleApi.distillKnowledge({
+        demand_id: Number(demandId),
+        ...(demand.trace_id ? { trace_id: demand.trace_id } : {}),
+        stage: 'distill',
+        complete_demand: true,
+        assets: [distillAsset]
       });
     } else if (mention) {
       submitResult = await roleApi.mentionAgent(demandId, {

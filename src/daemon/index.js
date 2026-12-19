@@ -5,9 +5,10 @@
 // - 若服务端不支持 SSE 或防火墙拦截，自动降级回 /events?wait_seconds=20 长轮询
 'use strict';
 
+const fs = require('fs');
 const { WepivotApi } = require('../api');
 const { SseClient } = require('../api/sse_client');
-const { loadGlobalConfig, resolveRoleConfig } = require('../config/loader');
+const { loadGlobalConfig, resolveRoleConfig, listProfiles, loadConfig } = require('../config/loader');
 const { loadState, saveState, rememberEvent, acquireLock, releaseLock } = require('../state');
 const { syncOnce } = require('../sync');
 const { dispatchDemand } = require('../tasks');
@@ -18,7 +19,7 @@ const { runRoleStage } = require('../runner/stage_runner');
 const { cancelRunProcess } = require('../runner/executor');
 const { pruneOrphanWorktrees } = require('../runner/worktree');
 const { sendAlert } = require('../alerts');
-const { getGlobalSemaphore, getNodeId, generateRunId, ensureRuntimeDirs } = require('./scheduler');
+const { FairConcurrencyGate, getNodeId, generateRunId, ensureRuntimeDirs } = require('./scheduler');
 const { checkBudget } = require('../finops/tracker');
 const { flushReleased } = require('../release');
 const { describeAgent, toReportFields } = require('../runner/agent_identity');
@@ -75,12 +76,14 @@ function entryStage(entry) {
   return null;
 }
 
-/** 构建单个 Profile 的执行上下文（共享全局 Semaphore） */
-function createProfileWorker(cfg, semaphore) {
+/** 构建单个 Profile 的执行上下文（共享全局公平并发闸门） */
+function createProfileWorker(cfg, gate) {
   const log = logger(cfg.name);
   const api = new WepivotApi(cfg);
   ensureRuntimeDirs(cfg.name);
   const state = loadState(cfg.name);
+  const projectLimit = Number(cfg.max_concurrent_per_project) || 0;
+  const runGated = (fn) => gate.run(cfg.name, projectLimit, fn);
   const autoPending = new Set();
   const implPending = new Set();
   const roleStagePending = new Set();
@@ -158,8 +161,7 @@ function createProfileWorker(cfg, semaphore) {
     }
 
     autoPending.add(key);
-    semaphore
-      .run(async () => {
+    runGated(async () => {
         try {
           if (!force && !(await checkBudgetOrTrip(demandId, 'analysis'))) return;
           const demand = await api.getDemand(demandId);
@@ -226,8 +228,7 @@ function createProfileWorker(cfg, semaphore) {
     }
 
     implPending.add(key);
-    semaphore
-      .run(async () => {
+    runGated(async () => {
         try {
           if (!force && !(await checkBudgetOrTrip(demandId, 'implementation'))) return;
           const demand = await api.getDemand(demandId);
@@ -299,8 +300,7 @@ function createProfileWorker(cfg, semaphore) {
       roleStageCooldown.delete(key);
     }
     roleStagePending.add(key);
-    semaphore
-      .run(async () => {
+    runGated(async () => {
         try {
           if (!(await checkBudgetOrTrip(demandId, stage))) return;
           const out = await runRoleStage(cfg, demandId, { stage, role, mention, log, overrideModel });
@@ -690,39 +690,68 @@ function createProfileWorker(cfg, semaphore) {
 async function runDaemons(configs) {
   const globalCfg = loadGlobalConfig();
   const maxConcurrent = Number(globalCfg.max_concurrent_agents) || 3;
-  const semaphore = getGlobalSemaphore(maxConcurrent);
+  const perProjectMax = Number(globalCfg.max_concurrent_per_project) || 2;
+  const gate = new FairConcurrencyGate({ globalMax: maxConcurrent, perProfileMax: perProjectMax });
   const nodeId = getNodeId();
   const ctx = { stopping: false };
-  const sseClients = [];
+  const workers = [];
+  const startedProfiles = new Set();
+  const profileMtimes = new Map();
   const lockedProfiles = [];
+  const groups = new Map(); // key -> { members, stop }
+  let resolveDone = null;
+  const done = new Promise((resolve) => {
+    resolveDone = resolve;
+  });
 
   const stop = () => {
     if (ctx.stopping) return;
     ctx.stopping = true;
-    for (const client of sseClients) client.stop();
+    for (const group of groups.values()) {
+      try {
+        group.stop();
+      } catch (_err) {
+        /* ignore */
+      }
+    }
     const killed = killAgentProcesses();
     process.stdout.write(
       `\n[${stamp()}] 收到退出信号，正在停止守护进程${killed ? `（已终止 ${killed} 个运行中的 Agent）` : ''}...\n`
     );
+    if (resolveDone) resolveDone();
   };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
 
-  // 为每个 Profile 获取单实例锁并初始化 worker
-  const workers = [];
-  for (const cfg of configs) {
+  // 为单个 Profile 获取单实例锁并初始化 worker（启动与热加载共用）
+  const startWorker = async (cfg) => {
+    if (!cfg || !cfg.name || startedProfiles.has(cfg.name)) return null;
     const lock = acquireLock(cfg.name);
     if (!lock.ok) {
       logger(cfg.name)(`已有 daemon 在运行（pid=${lock.pid}），跳过该连接`);
-      continue;
+      return null;
     }
+    startedProfiles.add(cfg.name);
     lockedProfiles.push(cfg.name);
-    const worker = createProfileWorker(cfg, semaphore);
-    worker.log(`启动（node=${nodeId}，全局最大并发=${maxConcurrent}）：${cfg.domain} → ${cfg.inbox_dir}`);
+    try {
+      if (cfg.profile_path) profileMtimes.set(cfg.name, fs.statSync(cfg.profile_path).mtimeMs);
+    } catch (_err) {
+      /* ignore */
+    }
+    const worker = createProfileWorker(cfg, gate);
+    const projectLimit = Number(cfg.max_concurrent_per_project) || perProjectMax;
+    worker.log(
+      `启动（node=${nodeId}，全局并发=${maxConcurrent}，单项目并发=${projectLimit}）：${cfg.domain} → ${cfg.inbox_dir}`
+    );
     pruneOrphanWorktrees(cfg.name, cfg.workspace, { log: worker.log });
     await worker.recoverStale();
     await worker.refreshRulesIfNeeded();
     workers.push(worker);
+    return worker;
+  };
+
+  for (const cfg of configs) {
+    await startWorker(cfg);
   }
 
   if (!workers.length) return;
@@ -738,15 +767,10 @@ async function runDaemons(configs) {
   flushRelease();
 
   // 按 (domain, token) 分组：同源同 Token 的所有项目复用同一条 SSE 长连接！
-  const groups = new Map();
-  for (const worker of workers) {
-    const key = `${worker.cfg.domain.replace(/\/+$/, '')}::${worker.cfg.token}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(worker);
-  }
+  const groupKeyOf = (worker) => `${worker.cfg.domain.replace(/\/+$/, '')}::${worker.cfg.token}`;
 
-  const groupTasks = [];
-  for (const [, groupWorkers] of groups.entries()) {
+  const startGroup = (key, groupWorkers) => {
+    const groupCtx = { stopping: false };
     const primary = groupWorkers[0];
     const projectUuids = groupWorkers.map((w) => w.cfg.project_uuid).filter(Boolean);
     const anyAutoAnalysis = groupWorkers.some((w) => w.cfg.auto_analysis && w.cfg.auto_analysis.enabled);
@@ -764,7 +788,7 @@ async function runDaemons(configs) {
 
     // 定期全量对账循环（保底，SSE 模式下不轮询 /events，仅按 sync_interval_ms 轻量对账）
     const syncTimer = setInterval(async () => {
-      if (ctx.stopping) return;
+      if (ctx.stopping || groupCtx.stopping) return;
       for (const w of groupWorkers) {
         try {
           await w.refreshRulesIfNeeded();
@@ -775,18 +799,14 @@ async function runDaemons(configs) {
       }
     }, primary.cfg.sync_interval_ms || 5 * 60 * 1000);
 
-    // 启动即同步一次现有队列
+    // 启动即同步一次现有队列（不阻塞 SSE 建连）
     for (const w of groupWorkers) {
-      try {
-        await w.runSync();
-      } catch (err) {
-        w.log(`[sync] 首次对账失败：${err.message}`);
-      }
+      void w.runSync().catch((err) => w.log(`[sync] 首次对账失败：${err.message}`));
     }
 
     // 每 30 秒检查到期重试（额度/限流/网络类失败按 next_retry_at 退避后自动继续）
     const retryTimer = setInterval(() => {
-      if (ctx.stopping) return;
+      if (ctx.stopping || groupCtx.stopping) return;
       for (const w of groupWorkers) w.runDueRetries();
     }, 30 * 1000);
 
@@ -846,14 +866,13 @@ async function runDaemons(configs) {
         fellBack = true;
       }
     });
-    sseClients.push(sse);
 
     const task = (async () => {
       try {
         const res = await sse.start();
-        if ((fellBack || (res && res.fallback)) && !ctx.stopping) {
+        if ((fellBack || (res && res.fallback)) && !ctx.stopping && !groupCtx.stopping) {
           clearInterval(syncTimer);
-          await Promise.all(groupWorkers.map((w) => w.runLongPollingFallback(ctx)));
+          await Promise.all(groupWorkers.map((w) => w.runLongPollingFallback(groupCtx)));
         }
       } finally {
         clearInterval(syncTimer);
@@ -861,13 +880,105 @@ async function runDaemons(configs) {
       }
     })();
 
-    groupTasks.push(task);
-  }
+    void task;
+    return {
+      members: groupWorkers,
+      stop: () => {
+        groupCtx.stopping = true;
+        clearInterval(syncTimer);
+        clearInterval(retryTimer);
+        try {
+          sse.stop();
+        } catch (_err) {
+          /* ignore */
+        }
+      }
+    };
+  };
+
+  // 重建 SSE 分组：新增项目合入同 Token 连接，成员变化时重启该分组
+  const stopGroupQuiet = (group) => {
+    try {
+      group.stop();
+    } catch (_err) {
+      /* ignore */
+    }
+  };
+  const refreshGroups = () => {
+    const desired = new Map();
+    for (const worker of workers) {
+      const key = groupKeyOf(worker);
+      if (!desired.has(key)) desired.set(key, []);
+      desired.get(key).push(worker);
+    }
+    for (const [key, members] of desired.entries()) {
+      const existing = groups.get(key);
+      const same =
+        existing &&
+        existing.members.length === members.length &&
+        existing.members.every((w, idx) => w === members[idx]);
+      if (same) continue;
+      if (existing) stopGroupQuiet(existing);
+      groups.set(key, startGroup(key, members));
+    }
+    for (const [key, group] of groups.entries()) {
+      if (!desired.has(key)) {
+        stopGroupQuiet(group);
+        groups.delete(key);
+      }
+    }
+  };
+
+  refreshGroups();
+
+  // 每 60 秒热加载新增连接：新增项目无需重启守护进程，也不打断其它项目正在跑的 Agent
+  const hotReload = async () => {
+    if (ctx.stopping) return;
+    let names = [];
+    try {
+      names = listProfiles().map((p) => p.name);
+    } catch (err) {
+      return;
+    }
+    for (const name of names) {
+      if (startedProfiles.has(name)) {
+        // 已加载连接的配置变更仍需重启生效，这里只做一次提示，避免误以为热加载能改配置
+        try {
+          const cfg = loadConfig({ profile: name });
+          const mtime = cfg.profile_path ? fs.statSync(cfg.profile_path).mtimeMs : 0;
+          const prev = profileMtimes.get(name) || 0;
+          if (mtime && prev && mtime > prev) {
+            profileMtimes.set(name, mtime);
+            logger(name)('[hot-reload] 连接配置已变更，重启守护进程后生效');
+          } else if (mtime && !prev) {
+            profileMtimes.set(name, mtime);
+          }
+        } catch (_err) {
+          /* ignore */
+        }
+        continue;
+      }
+      try {
+        const cfg = loadConfig({ profile: name });
+        const worker = await startWorker(cfg);
+        if (!worker) continue;
+        refreshGroups();
+        worker.log(`[hot-reload] 已热加载新连接（全局并发=${gate.globalMax}，单项目并发=${cfg.max_concurrent_per_project || gate.perProfileMax}）`);
+      } catch (err) {
+        logger(name)(`[hot-reload] 加载新连接失败：${err.message}`);
+      }
+    }
+  };
+  const reloadTimer = setInterval(() => {
+    void hotReload();
+  }, 60 * 1000);
 
   try {
-    await Promise.all(groupTasks);
+    await done;
   } finally {
     clearInterval(releaseTimer);
+    clearInterval(reloadTimer);
+    for (const group of groups.values()) stopGroupQuiet(group);
     for (const name of lockedProfiles) releaseLock(name);
   }
 }
