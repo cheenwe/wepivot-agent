@@ -26,7 +26,7 @@ const {
 const { WepivotApi } = require('./api');
 const { loadState, saveState, readPid, isRunning, stopProfile } = require('./state');
 const { syncOnce } = require('./sync');
-const { dispatchDemand, AI_STAGE_LABELS } = require('./tasks');
+const { dispatchDemand, AI_STAGE_LABELS, isQueueItemPending } = require('./tasks');
 const { runDaemons } = require('./daemon');
 const { analyzeDemand } = require('./auto');
 const { implementDemand } = require('./implement');
@@ -761,7 +761,7 @@ function cmdStatus(flags) {
         last_event_at: state.last_event_at,
         last_sync_at: state.last_sync_at,
         heartbeat_at: state.heartbeat_at,
-        queue_pending: Object.values(state.queue || {}).filter((q) => !q.acked).length,
+        queue_pending: Object.values(state.queue || {}).filter(isQueueItemPending).length,
         queue_total: Object.keys(state.queue || {}).length,
         stats: state.stats,
         finops,
@@ -803,7 +803,7 @@ function cmdStatus(flags) {
   console.log(`  最近事件：${state.last_event_at || '-'}`);
   console.log(`  最近扫描：${state.last_sync_at || '-'}`);
   console.log(`  心跳：${state.heartbeat_at || '-'}`);
-  console.log(`  队列：${items.filter((item) => !item.acked).length} 待处理 / ${items.length} 总计`);
+  console.log(`  队列：${items.filter(isQueueItemPending).length} 待处理 / ${items.length} 总计`);
   console.log(
     `  今日 Token：${formatTokens(finops.total_tokens)}（输入 ${formatTokens(finops.input_tokens)} / 输出 ${formatTokens(
       finops.output_tokens
@@ -881,7 +881,7 @@ function cmdQueue(flags) {
   const cfg = loadCfg(flags);
   const state = loadState(cfg.name);
   const items = Object.values(state.queue || {})
-    .filter((item) => flags.all || !item.acked)
+    .filter((item) => flags.all || isQueueItemPending(item))
     .sort((a, b) => String(a.dispatched_at).localeCompare(String(b.dispatched_at)))
     .map((item) => ({
       ...item,

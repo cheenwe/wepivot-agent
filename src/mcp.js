@@ -8,6 +8,7 @@ const { WepivotApi } = require('./api');
 const { loadState, saveState, readPid, isRunning } = require('./state');
 const { ensureRules } = require('./rules');
 const { ensureDir } = require('./config');
+const { isQueueItemPending } = require('./tasks');
 const { getNodeId, generateRunId } = require('./daemon/scheduler');
 const { detectAgent, toReportFields } = require('./runner/agent_identity');
 
@@ -617,7 +618,7 @@ function createHandlers(cfg, api) {
         profile: cfg.name,
         cursor: state.cursor,
         last_sync_at: state.last_sync_at,
-        items: items.filter((item) => args.include_acked || !item.acked)
+        items: items.filter((item) => args.include_acked || isQueueItemPending(item))
       };
     },
 

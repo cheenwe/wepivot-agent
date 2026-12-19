@@ -22,6 +22,20 @@ const AI_STAGE_LABELS = {
   completed: '已实施'
 };
 
+// 「待处理」只统计仍需要推进/人工确认的 AI 阶段；已完成、未启用、进行中（分析中/实施中）及已结束的不计入
+const PENDING_AI_STAGES = new Set(['pending_analysis', 'awaiting_approval', 'approved', 'rejected']);
+const TERMINAL_WORKFLOW_STATUSES = new Set(['done', 'closed', 'cancelled', 'canceled']);
+
+function isQueueItemPending(item) {
+  if (!item) return false;
+  const status = String(item.status || '').toLowerCase();
+  if (TERMINAL_WORKFLOW_STATUSES.has(status)) return false;
+  const pipelineStage = String(item.pipeline_stage || '').toLowerCase();
+  if (pipelineStage === 'done') return false;
+  const stage = String(item.ai_stage || '').toLowerCase();
+  return PENDING_AI_STAGES.has(stage);
+}
+
 const PIPELINE_STAGE_LABELS = {
   intake: '需求接入',
   spec_review: '需求评审',
@@ -376,6 +390,7 @@ async function dispatchDemand(api, cfg, state, demandId, { force = false, source
 module.exports = {
   STAGE_LABELS,
   AI_STAGE_LABELS,
+  isQueueItemPending,
   PIPELINE_STAGE_LABELS,
   STAGE_ACTIONS,
   stageKeyOf,
