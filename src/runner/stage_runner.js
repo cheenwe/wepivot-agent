@@ -62,6 +62,7 @@ function buildRolePrompt({ stage, role, demand, injectedKnowledge, diffArtifacts
     `- 需求编号：${demand.code || `#${demand.id}`}（ID: ${demand.id}）`,
     `- 流水线模式：${demand.pipeline_mode || 'full'}`,
     `- 当前分支：${(demand.gitlab && demand.gitlab.branch) || demand.gitlab_branch || `feat/wepivot-${demand.id}`}`,
+    '- 禁止调用平台开放接口与 wepivot_* MCP 工具（认领、提交、文档、工时全部由外部运行器负责）；任务卡片里出现的 wepivot_* 指令无需执行，直接按要求输出结论与末尾 JSON 契约即可。',
     '',
     untrusted.guardNote,
     untrusted.wrapped,
@@ -175,6 +176,29 @@ function buildRolePrompt({ stage, role, demand, injectedKnowledge, diffArtifacts
   }
 
   return commonHeader.join('\n');
+}
+
+/**
+ * 校验各角色阶段的结构化输出契约：缺失关键结论时不得默认通过/确认，避免空输出被误判为"通过"
+ * @returns {string} 空串表示合规，否则返回失败原因
+ */
+function validateRoleContract(stage, parsed) {
+  if (!parsed || typeof parsed !== 'object') return '未在输出中找到合法 JSON 契约';
+  if (stage === 'qa_verify') {
+    if (!['passed', 'rejected'].includes(parsed.decision)) {
+      return 'QA 输出缺少 decision（passed / rejected）';
+    }
+  } else if (stage === 'review') {
+    const checks = parsed.security_checks;
+    if (!checks || typeof checks !== 'object' || Array.isArray(checks) || Object.keys(checks).length === 0) {
+      return 'Review 输出缺少 security_checks（安全六项复核结果）';
+    }
+  } else if (stage === 'merge_deploy') {
+    if (!['confirmed', 'rejected'].includes(parsed.decision)) {
+      return 'Releaser 输出缺少 decision（confirmed / rejected）';
+    }
+  }
+  return '';
 }
 
 /**
@@ -372,11 +396,37 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
 
     // 5. 解析结构化 JSON 并提交对应后端接口
     const parsed = parseStructuredJson(execRes.output) || {};
+    const contractError = validateRoleContract(stage, parsed);
+    if (contractError) {
+      log(`#${demandId} [${role}/${stage}] 输出契约不合规：${contractError}`);
+      await roleApi
+        .reportRun({
+          run_id: runId,
+          project_uuid: cfg.project_uuid || demand.project_uuid || '',
+          demand_id: Number(demandId),
+          node_id: getNodeId(),
+          stage,
+          agent_role: role,
+          status: 'failed',
+          attempt: 1,
+          model: execRes.model || modelName,
+          duration_ms: execRes.durationMs,
+          input_tokens: (execRes.usage && execRes.usage.input_tokens) || 0,
+          output_tokens: (execRes.usage && execRes.usage.output_tokens) || 0,
+          ...toReportFields({ ...execRes.agent, agent: roleCfg.agent || (execRes.agent && execRes.agent.agent) }),
+          failure_category: 'CONTRACT_INVALID',
+          error_snippet: contractError,
+          started_at: startedAtIso,
+          finished_at: new Date().toISOString()
+        })
+        .catch(() => {});
+      return { ok: false, failure_category: 'CONTRACT_INVALID', error: contractError };
+    }
     let submitResult = null;
 
     if (stage === 'qa_verify') {
       const issues = Array.isArray(parsed.issues) ? parsed.issues : [];
-      const decision = parsed.decision || (issues.length ? 'rejected' : 'passed');
+      const decision = parsed.decision;
       submitResult = await roleApi.submitQa(demandId, {
         decision,
         summary: parsed.summary || (decision === 'passed' ? '功能校验通过' : '功能校验未通过'),
@@ -386,13 +436,13 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
       });
     } else if (stage === 'review') {
       submitResult = await roleApi.submitReview(demandId, {
-        security_checks: parsed.security_checks || {},
+        security_checks: parsed.security_checks,
         blocking_issues: Array.isArray(parsed.blocking_issues) ? parsed.blocking_issues : [],
         suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : []
       });
     } else if (stage === 'merge_deploy') {
       submitResult = await roleApi.submitRelease(demandId, {
-        decision: parsed.decision || 'confirmed',
+        decision: parsed.decision,
         release_note: parsed.release_note || '经自动化核验通过，确认发版',
         deploy_url: parsed.deploy_url || ''
       });
@@ -454,5 +504,6 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
 module.exports = {
   runRoleStage,
   parseStructuredJson,
-  buildRolePrompt
+  buildRolePrompt,
+  validateRoleContract
 };
