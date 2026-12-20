@@ -69,8 +69,15 @@ async function cmdRole(positional, flags, loadCfg) {
     const profile = raw.profiles[cfg.name];
     profile.pipeline_roles = profile.pipeline_roles || {};
     const cur = { ...(profile.pipeline_roles[role] || {}) };
-    if (flags.enable || flags.on) cur.enabled = true;
-    if (flags.disable || flags.off) cur.enabled = false;
+    if (flags.enable || flags.on) {
+      cur.enabled = true;
+      cur.override_disabled = false;
+    }
+    if (flags.disable || flags.off) {
+      cur.enabled = false;
+      // 标记项目级显式禁用，避免被全局共享角色池的 enabled=true 覆盖
+      cur.override_disabled = true;
+    }
     if (flags.agent) cur.agent = String(flags.agent).trim();
     if (flags.model !== undefined && flags.model !== true) cur.model = String(flags.model).trim();
     if (flags.token !== undefined && flags.token !== true) cur.token = String(flags.token).trim();
@@ -79,8 +86,14 @@ async function cmdRole(positional, flags, loadCfg) {
     if (flags['auto-confirm'] === 'on' || flags['auto-confirm'] === true) cur.auto_confirm = true;
     if (flags['auto-confirm'] === 'off') cur.auto_confirm = false;
     const dryRunFlag = flags['dry-run'];
-    if (dryRunFlag === 'on' || dryRunFlag === true || dryRunFlag === 'true') cur.dry_run = true;
-    if (dryRunFlag === 'off' || dryRunFlag === 'false') cur.dry_run = false;
+    if (dryRunFlag === 'on' || dryRunFlag === true || dryRunFlag === 'true') {
+      cur.dry_run = true;
+      cur.override_dry_run = true;
+    }
+    if (dryRunFlag === 'off' || dryRunFlag === 'false') {
+      cur.dry_run = false;
+      cur.override_dry_run = true;
+    }
     profile.pipeline_roles[role] = cur;
     saveRaw(raw);
     const merged = resolveRoleConfig(loadCfg(flags), role);

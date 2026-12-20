@@ -25,6 +25,7 @@ const { checkBudget } = require('../finops/tracker');
 const { flushReleased } = require('../release');
 const { describeAgent, toReportFields } = require('../runner/agent_identity');
 const { runApprovalReview } = require('../approval/review');
+const { recordApprovalDecision } = require('../approval/stats');
 
 function stamp() {
   const d = new Date();
@@ -605,6 +606,23 @@ function createProfileWorker(cfg, gate) {
     const evName = String((payload && payload.event) || '');
     log(`[sse] 收到 task_dispatch：#${demandId}（${evName || payload.ai_stage || '-'}）`);
     try {
+      // 自动批准后的回流拒绝计入误判率（同一需求只记一次）
+      if (['demand.qa_rejected', 'demand.review_rejected', 'demand.ci_failed'].includes(evName)) {
+        const approvedEntry = state.queue && state.queue[String(demandId)];
+        if (
+          approvedEntry &&
+          approvedEntry.approval &&
+          approvedEntry.approval.status === 'approved' &&
+          !approvedEntry.approval.overturned
+        ) {
+          approvedEntry.approval.overturned = true;
+          approvedEntry.approval.overturned_at = new Date().toISOString();
+          approvedEntry.approval.overturned_event = evName;
+          recordApprovalDecision(cfg.name, { overturned: true });
+          saveState(cfg.name, state);
+          log(`#${demandId} 自动批准后收到 ${evName}，已记录为误判退回`);
+        }
+      }
       // 多 Agent 五岗位协同事件自动路由（QA 功能校验 / 独立复核 / 发版确认 / 知识蒸馏 / @会诊）
       if (evName === 'demand.qa_verify') {
         const launched = scheduleRoleStage(demandId, { stage: 'qa_verify', role: 'qa', force: true });

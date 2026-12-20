@@ -14,7 +14,7 @@ const { classifyRisk, hasAcceptanceCriteria, wasRejectedBefore } = require('../s
 const { runApprovalReview } = require('../src/approval/review');
 const { getTodayApprovalStats, recordApprovalDecision } = require('../src/approval/stats');
 const { buildRolePrompt, validateRoleContract } = require('../src/runner/stage_runner');
-const { resolveRoleConfig } = require('../src/config/loader');
+const { resolveRoleConfig, loadConfig } = require('../src/config/loader');
 const { loadState, saveState } = require('../src/state');
 const { loadRaw } = require('../src/config/loader');
 const { createProfileWorker } = require('../src/daemon');
@@ -699,6 +699,151 @@ async function testDaemonFallbackSchedule() {
   assert.strictEqual(snap.false_positive_rate, 1);
 }
 
+async function testGlobalRoleInheritanceAndDisable() {
+  const profilesDir = path.join(tempHome, 'profiles');
+  fs.mkdirSync(profilesDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(tempHome, 'config.json'),
+    JSON.stringify({
+      default_profile: 'global-role-test',
+      pipeline_roles: {
+        approver: {
+          enabled: true,
+          dry_run: false,
+          token: 'wpat_global_approver',
+          command: 'cursor-agent -p --mode plan --trust'
+        }
+      }
+    }),
+    'utf8'
+  );
+  const writeProfile = (approver) => {
+    fs.writeFileSync(
+      path.join(profilesDir, 'global-role-test.json'),
+      JSON.stringify({
+        name: 'global-role-test',
+        domain: 'http://localhost:3000',
+        token: 'wpat_root_global',
+        project_uuid: 'proj-global',
+        workspace: tempHome,
+        pipeline_roles: { approver }
+      }),
+      'utf8'
+    );
+  };
+
+  // 项目未配置 approver（归一化后带默认 dry_run=true）：应继承全局 enabled/token/command/dry_run
+  writeProfile({ enabled: false, token: '', command: '' });
+  let cfg = loadConfig({ profile: 'global-role-test' });
+  let rc = resolveRoleConfig(cfg, 'approver');
+  assert.strictEqual(rc.enabled, true);
+  assert.strictEqual(rc.token, 'wpat_global_approver');
+  assert.strictEqual(rc.command, 'cursor-agent -p --mode plan --trust');
+  assert.strictEqual(rc.dry_run, false, '全局 dry_run=false 应能继承到项目');
+
+  // 项目显式禁用（role set --disable 会写 override_disabled）：不得被全局 enabled 覆盖
+  writeProfile({ enabled: false, override_disabled: true, token: '', command: '' });
+  cfg = loadConfig({ profile: 'global-role-test' });
+  rc = resolveRoleConfig(cfg, 'approver');
+  assert.strictEqual(rc.enabled, false, '项目显式禁用应生效');
+  assert.strictEqual(rc.token, 'wpat_global_approver');
+
+  // 项目显式覆盖 dry_run（role set --dry-run 会写 override_dry_run）：保留项目值
+  writeProfile({ enabled: false, dry_run: true, override_dry_run: true, token: '', command: '' });
+  cfg = loadConfig({ profile: 'global-role-test' });
+  rc = resolveRoleConfig(cfg, 'approver');
+  assert.strictEqual(rc.dry_run, true, '项目显式 dry_run=true 应生效');
+}
+
+async function testStatsFailedAndOverturn() {
+  // 二次校验失败计入 failed
+  {
+    const cfg = makeApproverCfg({ cfg: { name: 'approval-stats-failed' } });
+    const demand = lowDemand({ id: 221, ai_analyzed_at: '2026-12-20T15:00:00.000Z' });
+    installMockFetch(({ method, path: p }) => {
+      if (method === 'GET' && p.endsWith('/demands/221')) {
+        return jsonResponse(200, { demand: { ...demand, ai_stage: 'approved' } });
+      }
+      return jsonResponse(200, { ok: true });
+    });
+    const state = { profile: cfg.name, queue: {}, stats: {} };
+    const { alert } = captureAlerts();
+    const out = await runApprovalReview({
+      cfg,
+      api: new (require('../src/api').WepivotApi)(cfg),
+      demand,
+      state,
+      alert,
+      llmReview: async () => llmJson({ veto: false, risk_level: 'low', reasons: [], conditions: [] })
+    });
+    assert.strictEqual(out.status, 'failed');
+    const snap = getTodayApprovalStats(cfg.name);
+    assert.strictEqual(snap.failed, 1);
+    assert.strictEqual(snap.total, 1);
+  }
+
+  // 自动批准后收到 qa_rejected 事件：记录误判退回且同一需求只记一次
+  {
+    const profileName = 'approval-overturn';
+    const cfg = makeApproverCfg({
+      cfg: { name: profileName, inbox_dir: path.join(tempHome, 'inbox-overturn') }
+    });
+    recordApprovalDecision(profileName, { status: 'approved', dry_run: false });
+    const initial = {
+      profile: profileName,
+      cursor: 0,
+      queue: {
+        401: {
+          id: 401,
+          code: 'D-0401',
+          title: '自动批准后被退回',
+          stage: 'implementation',
+          ai_stage: 'approved',
+          ai_stage_label: '已批准·待实施',
+          card: path.join(tempHome, 'inbox-overturn', 'card.md'),
+          acked: false,
+          approval: {
+            status: 'approved',
+            level: 'low',
+            dry_run: false,
+            key: '2026-12-20T15:10:00.000Z'
+          }
+        }
+      },
+      seen_event_ids: [],
+      stats: { dispatched: 0, events: 0, errors: 0 }
+    };
+    saveState(profileName, initial);
+    installMockFetch(({ method, path: p }) => {
+      if (method === 'GET' && p.endsWith('/demands/401')) {
+        return jsonResponse(200, {
+          demand: {
+            id: 401,
+            code: 'D-0401',
+            title: '自动批准后被退回',
+            ai_stage: 'approved',
+            status: 'completed',
+            status_label: '已完成',
+            tags: ['已实施']
+          }
+        });
+      }
+      return jsonResponse(200, { ok: true, demands: [] });
+    });
+    const worker = createProfileWorker(cfg, new FairConcurrencyGate({ globalMax: 2, perProfileMax: 2 }));
+    await worker.handleTaskDispatch({ demand_id: 401, event: 'demand.qa_rejected' });
+    await worker.handleTaskDispatch({ demand_id: 401, event: 'demand.qa_rejected' });
+    const entry = worker.state.queue['401'];
+    assert.strictEqual(entry.approval.overturned, true);
+    assert.strictEqual(entry.approval.overturned_event, 'demand.qa_rejected');
+    const snap = getTodayApprovalStats(profileName);
+    assert.strictEqual(snap.total, 1);
+    assert.strictEqual(snap.auto_approved, 1);
+    assert.strictEqual(snap.overturned, 1);
+    assert.strictEqual(snap.false_positive_rate, 1);
+  }
+}
+
 async function main() {
   const origFetch = global.fetch;
   try {
@@ -712,6 +857,8 @@ async function main() {
     await testRejectedBeforeEscalates();
     await test403DisablesApprover();
     await testDaemonFallbackSchedule();
+    await testGlobalRoleInheritanceAndDisable();
+    await testStatsFailedAndOverturn();
     console.log(
       'PASS verify_auto_approval (risk rules, stage approval prompt, auto approve, escalate, dry_run, veto/invalid JSON retry, idempotency, no-token alert, 403 disable, daemon fallback)'
     );

@@ -319,7 +319,11 @@ async function runApprovalReview({
       status: 'escalated',
       dry_run: dryRun,
       suggested_reject: suggestReject,
-      vetoed: Boolean(llm && llm.veto === true)
+      vetoed: Boolean(
+        llm &&
+          (llm.veto === true ||
+            (llm.risk_level && String(llm.risk_level).toLowerCase() !== 'low'))
+      )
     });
 
     emitAlert(
@@ -465,6 +469,7 @@ async function runApprovalReview({
     };
     entry.approval = approval;
     persist();
+    recordApprovalDecision(cfg.name, { status: 'failed', dry_run: false });
     return { ok: false, status: 'failed', reason: 'not_awaiting_approval', approval };
   }
 

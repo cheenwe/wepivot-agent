@@ -473,8 +473,12 @@ function mergePipelineRoles(globalRoles = {}, profileRoles = {}) {
       merged.enabled = true;
       if (g.auto_confirm === true) merged.auto_confirm = true;
     }
-    if (!hasOwnOverride && g.dry_run !== undefined && p.dry_run === undefined) {
-      merged.dry_run = g.dry_run;
+    if (!hasOwnOverride && g.dry_run !== undefined) {
+      // profile 经 newProfile 归一化后会带上角色默认 dry_run，需区分“默认值”与“项目显式覆盖”
+      const dryRunExplicit =
+        p.override_dry_run === true ||
+        (p.dry_run !== undefined && g.dry_run !== undefined && p.dry_run !== def.dry_run);
+      if (!dryRunExplicit) merged.dry_run = g.dry_run;
     }
     out[key] = merged;
   }
