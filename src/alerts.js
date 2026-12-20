@@ -9,19 +9,56 @@ const { ensureDir } = require('./config');
 const DEDUPE = new Map();
 
 function alertsFile(profile) {
-  return path.join(os.homedir(), '.wepivot', `alerts-${profile}.jsonl`);
+  const homeDir = process.env.WEPIVOT_HOME || path.join(os.homedir(), '.wepivot');
+  return path.join(homeDir, `alerts-${profile}.jsonl`);
 }
 
-function desktopNotify(title, message) {
-  if (process.platform !== 'darwin') return;
-  const esc = (text) => String(text).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  execFile(
-    'osascript',
-    ['-e', `display notification "${esc(message)}" with title "${esc(title)}" sound name "Glass"`],
-    () => {
-      /* 系统通知失败不影响主流程 */
+function platformDemandUrl(cfg, demandId) {
+  const base = String((cfg && cfg.domain) || '').replace(/\/+$/, '');
+  const projectUuid = String((cfg && cfg.project_uuid) || '').trim();
+  if (!base || !projectUuid || demandId === undefined || demandId === null || demandId === '') return '';
+  return `${base}/app/projects/${projectUuid}/board?feedback=${demandId}`;
+}
+
+// launchd 启动的守护进程 PATH 很精简，这里直接按常见安装位置解析 terminal-notifier
+function resolveTerminalNotifier() {
+  const candidates = [
+    '/opt/homebrew/bin/terminal-notifier',
+    '/usr/local/bin/terminal-notifier',
+    '/opt/local/bin/terminal-notifier'
+  ];
+  return candidates.find((bin) => {
+    try {
+      return fs.existsSync(bin);
+    } catch (_err) {
+      return false;
     }
-  );
+  }) || '';
+}
+
+// macOS：优先 terminal-notifier（支持点击直接打开平台需求），未安装则退回 osascript 系统通知
+function desktopNotify(title, message, url) {
+  if (process.platform !== 'darwin') return;
+  const fallback = () => {
+    const esc = (text) => String(text).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    execFile(
+      'osascript',
+      ['-e', `display notification "${esc(message)}" with title "${esc(title)}" sound name "Glass"`],
+      () => {
+        /* 系统通知失败不影响主流程 */
+      }
+    );
+  };
+
+  const notifier = resolveTerminalNotifier();
+  if (url && notifier) {
+    const args = ['-title', String(title), '-message', String(message), '-sound', 'Glass', '-open', url];
+    execFile(notifier, args, (err) => {
+      if (err) fallback();
+    });
+    return;
+  }
+  fallback();
 }
 
 /**
@@ -46,6 +83,7 @@ function sendAlert(cfg, alert) {
     title,
     message,
     demand_id: alert.demand_id || null,
+    url: platformDemandUrl(cfg, alert.demand_id),
     key
   };
 
@@ -56,7 +94,7 @@ function sendAlert(cfg, alert) {
     /* 写提醒失败不影响调度 */
   }
 
-  if (notify.desktop !== false) desktopNotify(title, message);
+  if (notify.desktop !== false) desktopNotify(title, message, record.url);
   return record;
 }
 

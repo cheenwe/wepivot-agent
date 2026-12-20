@@ -6,6 +6,16 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 
+const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wepivot-test-devflow-'));
+process.env.WEPIVOT_HOME = isolatedHome;
+process.on('exit', () => {
+  try {
+    fs.rmSync(isolatedHome, { recursive: true, force: true });
+  } catch (_err) {
+    /* ignore */
+  }
+});
+
 const { WepivotApi } = require('../src/api');
 const { createHandlers, TOOLS } = require('../src/mcp');
 const { createProfileWorker } = require('../src/daemon');

@@ -12,7 +12,8 @@ const { saveState } = require('./state');
 const DEFAULT_TAGS = ['已发版'];
 
 function ledgerPath() {
-  return process.env.WEPIVOT_RELEASE_LEDGER || path.join(os.homedir(), '.wepivot', 'releases.jsonl');
+  const homeDir = process.env.WEPIVOT_HOME || path.join(os.homedir(), '.wepivot');
+  return process.env.WEPIVOT_RELEASE_LEDGER || path.join(homeDir, 'releases.jsonl');
 }
 
 function readNewLines(offset) {

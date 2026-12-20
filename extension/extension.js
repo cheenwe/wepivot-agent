@@ -286,20 +286,38 @@ function alertsFileFor(profile) {
   return path.join(os.homedir(), '.wepivot', `alerts-${profile}.jsonl`);
 }
 
+const platformUrlCache = new Map();
+
+async function resolvePlatformUrl(profile, demandId, knownUrl) {
+  if (knownUrl) return knownUrl;
+  if (!profile || demandId === undefined || demandId === null || demandId === '') return '';
+  let status = platformUrlCache.get(profile);
+  if (!status) {
+    status = (await fetchStatus(profile)) || {};
+    platformUrlCache.set(profile, status);
+    setTimeout(() => platformUrlCache.delete(profile), 5 * 60 * 1000);
+  }
+  return platformBoardUrl(status.domain, status.project_uuid, demandId);
+}
+
 function revealAlert(item) {
-  const actions = item.demand_id ? ['查看详情'] : [];
+  const actions = item.demand_id ? ['查看详情', '打开平台'] : [];
   const text = `${item.title}${item.message ? `：${item.message}` : ''}`;
   let shown;
   if (item.level === 'error') shown = vscode.window.showErrorMessage(text, ...actions);
   else if (item.level === 'warning') shown = vscode.window.showWarningMessage(text, ...actions);
   else shown = vscode.window.showInformationMessage(text, ...actions);
   if (actions.length) {
-    shown.then((choice) => {
+    shown.then(async (choice) => {
       if (choice === '查看详情') {
         vscode.commands.executeCommand('wepivot.openDetail', {
           profile: item.profile,
           id: item.demand_id
         });
+      } else if (choice === '打开平台') {
+        const url = await resolvePlatformUrl(item.profile, item.demand_id, item.url);
+        if (url) await vscode.env.openExternal(vscode.Uri.parse(url));
+        else vscode.window.showWarningMessage('无法解析平台地址，请先绑定 WePivot 连接');
       }
     });
   }
@@ -648,6 +666,12 @@ const AI_STAGE_GROUPS = [
   { stage: 'completed', label: '已实施', icon: 'pass-filled' }
 ];
 const STAGE_LABELS = { analysis: '需求分析', implementation: '批准后实施' };
+const APPROVAL_STATUS_LABELS = {
+  pending: 'AI 审批中',
+  approved: '已自动批准',
+  escalated: '待人工审批',
+  failed: 'AI 审批失败'
+};
 let tasksProviderRef = null;
 let tasksViewRef = null;
 
@@ -676,13 +700,24 @@ function stageNode(profile, stage, items, label, icon) {
 function taskNode(profile, item) {
   const node = new vscode.TreeItem(`#${item.id} ${item.code || ''}`.trim());
   const statusText = item.ai_stage_label || item.ai_stage || '-';
-  node.description = `${statusText} · ${item.title || ''}`;
-  node.tooltip = [
+  const approval = item.approval || null;
+  const approvalText = approval && APPROVAL_STATUS_LABELS[approval.status] ? APPROVAL_STATUS_LABELS[approval.status] : '';
+  node.description = `${statusText}${approvalText ? ` · ${approvalText}` : ''} · ${item.title || ''}`;
+  const tooltipLines = [
     item.title || '',
-    `状态：${statusText}${item.status_label ? `（需求 ${item.status_label}）` : ''}`,
-    `落盘目录：${STAGE_LABELS[item.stage] || item.stage}`,
-    `卡片：${item.card || '-'}`
-  ].join('\n');
+    `状态：${statusText}${item.status_label ? `（需求 ${item.status_label}）` : ''}`
+  ];
+  if (approvalText) {
+    tooltipLines.push(
+      `AI 预审：${approvalText}${approval.level ? `（${approval.level}）` : ''}${approval.dry_run ? ' [dry_run]' : ''}`
+    );
+    if (Array.isArray(approval.reasons) && approval.reasons.length) {
+      tooltipLines.push(`审批依据：${approval.reasons.join('；')}`);
+    }
+  }
+  tooltipLines.push(`落盘目录：${STAGE_LABELS[item.stage] || item.stage}`);
+  tooltipLines.push(`卡片：${item.card || '-'}`);
+  node.tooltip = tooltipLines.join('\n');
   node.id = `${profile}:${item.id}`;
   node.contextValue = 'wepivotTask';
   node.iconPath = new vscode.ThemeIcon(

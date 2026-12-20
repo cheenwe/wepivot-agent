@@ -124,6 +124,32 @@ wepivot daemon --stop                # 停止全部连接
 2. 编辑器命令面板执行 `WePivot: 设置人工审批密钥`，粘贴该 Token；
 3. 打开待批准需求 → 点「批准（人工确认）」→ 确认 → 状态变为「已批准·待实施」。
 
+## AI 业务审批（低风险自动批准，高风险转人工）
+
+分析完成进入 `awaiting_approval` 后，可选的 `approver` 角色 Agent 会做业务预审：
+
+- **规则可批准，LLM 只能否决**：先按确定性规则分级；只有规则判定 low 才调用 approver LLM 复核，LLM `veto=true` 或 `risk_level != low` 一律转人工，不能把规则高风险升为低风险。
+- **低风险白名单**：单模块、改动文件 ≤3、无新增文件、预估工时 0–4h、无 DB/迁移/权限/鉴权/菜单/资金/核销/成本等高风险关键词、分析文档含明确验收标准、改造清单均为 low 风险。
+- **强制转人工（高风险）**：命中 DB 迁移/批量修复/回填、权限/角色/菜单/Token、开票/回款/结算/核销/成本/合同价；跨 ≥2 个模块；改动 >5 文件或新增 ≥2 文件；预估 >8h；分析存在待确认/问题清单；改造清单为空或全部高风险；曾被人驳回后重新分析。
+- **其余情况**：一律 `unknown` 转人工；自动审批按 `ai_analyzed_at` 幂等，同一需求只审批一次。
+- **审计**：自动批准打标签 `AI审批·低风险`，`approval_note` 写明风险等级/信号/文件数/工时/验收标准来源；转人工打 `转人工·高风险`（建议驳回时追加 `建议驳回`），并 @审批人 + 写 `alerts-<profile>.jsonl`（含平台链接）；状态记录在 `state.queue[id].approval`。
+- **失败兜底**：无 approver 专用 Token、平台 403/409/422、LLM 输出非法 JSON（重试 1 次后）、评审超时 >5min 均转人工不误批；连续 3 次 403 自动关闭 `approver.enabled` 并告警。`dry_run=true` 时只打建议标签与告警，不调用 `human_approve`。
+- **配置与灰度**：
+
+  ```bash
+  # 平台生成「仅人工审批（approver）」角色专用 Token（禁止复用主 Token）
+  # 默认 dry_run=true，先灰度观察预审结论
+  wepivot role set approver --token wpat_xxx --enable --dry-run on
+
+  # 灰度确认无误后开启自动批准
+  wepivot role set approver --dry-run off
+
+  # 关闭 / 回滚（立即恢复全部转人工，无需改代码）
+  wepivot role set approver --disable
+  ```
+
+  Token 存放于 `profile.pipeline_roles.approver.token`，也可用环境变量 `WEPIVOT_APPROVER_TOKEN` 兜底。默认阈值见 `src/approval/risk.js`；如需收紧只自动批准单文件文案，可调整 `classifyRisk` 阈值后再灰度。
+
 ## 自动分析（可选）
 
 开启后，需求一旦进入分析队列，daemon 会自动完成「认领 → 只读分析 → 提交送审 → 回填预估工时」，
@@ -376,6 +402,7 @@ wepivot profile add --name <连接名> --domain ... --token ... \
 | `wepivot implement --id 23` | 单条已批准需求立即实施 |
 | `wepivot alerts` | 查看最近的主动提醒 |
 | `wepivot approve --id 21` | 人工确认批准（需 `WEPIVOT_APPROVER_TOKEN`） |
+| `wepivot role list\|set\|test [role]` | 配置多岗位角色（含 `approver` 业务预审：Token / 启停 / `--dry-run on\|off`） |
 | `wepivot download --id 21 --attachment-id 5` | 下载附件 |
 | `wepivot create --title "..." [--description "..."]` | 新建需求（需平台开放 `POST /demands`，未上线时提示手动建单） |
 | `wepivot mcp [--profile x] [--project dir]` | MCP stdio 服务（编辑器调用） |

@@ -22,9 +22,65 @@ const AI_STAGE_LABELS = {
   completed: '已实施'
 };
 
+// AI 业务预审状态文案
+const APPROVAL_STATUS_LABELS = {
+  pending: 'AI 审批中',
+  approved: '已自动批准',
+  escalated: '待人工审批',
+  failed: 'AI 审批失败'
+};
+
+function approvalLabelOf(approval) {
+  if (!approval || !approval.status) return '';
+  return APPROVAL_STATUS_LABELS[approval.status] || approval.status;
+}
+
 // 「待处理」只统计仍需要推进/人工确认的 AI 阶段；已完成、未启用、进行中（分析中/实施中）及已结束的不计入
 const PENDING_AI_STAGES = new Set(['pending_analysis', 'awaiting_approval', 'approved', 'rejected']);
-const TERMINAL_WORKFLOW_STATUSES = new Set(['done', 'closed', 'cancelled', 'canceled']);
+const TERMINAL_WORKFLOW_STATUSES = new Set(['done', 'closed', 'completed', 'cancelled', 'canceled']);
+const TERMINAL_STATUS_LABELS = new Set(['已完成', '已关闭', '已取消']);
+// 人工/AI 打过「已实施」标签的需求一律不再交给 AI，避免重复分析或实施
+const AI_SKIP_TAGS = new Set(['已实施']);
+
+function normalizeDemandTags(demand) {
+  const raw = Array.isArray(demand && demand.tags) ? demand.tags : [];
+  return raw
+    .map((tag) => {
+      if (typeof tag === 'string') return tag.trim();
+      if (tag && typeof tag === 'object') return String(tag.name || tag.label || tag.title || '').trim();
+      return '';
+    })
+    .filter(Boolean);
+}
+
+const AI_REWORK_PIPELINE_STAGES = new Set(['coding', 'qa_verify', 'review', 'merge_deploy', 'ci', 'distill']);
+
+/** 工作流已完成 / 已加「已实施」标签：AI 跳过（处于活跃流水线或 QA/Review 打回待修时放行） */
+function isDemandClosedForAi(demand) {
+  if (!demand) return false;
+
+  const statusKey = String(demand.status || '').toLowerCase();
+  if (TERMINAL_WORKFLOW_STATUSES.has(statusKey)) return true;
+
+  const statusLabel = String(demand.status_label || '').trim();
+  if (TERMINAL_STATUS_LABELS.has(statusLabel)) return true;
+
+  const pipelineStage = String(demand.pipeline_stage || '').toLowerCase();
+  if (pipelineStage === 'done' || pipelineStage === 'handed_to_human') return true;
+
+  const hasActiveRework =
+    AI_REWORK_PIPELINE_STAGES.has(pipelineStage) ||
+    String(demand.qa_status || '').toLowerCase() === 'rejected' ||
+    String(demand.review_status || '').toLowerCase() === 'rejected' ||
+    (Array.isArray(demand.corrections) && demand.corrections.length > 0);
+
+  if (normalizeDemandTags(demand).some((tag) => AI_SKIP_TAGS.has(tag)) && !hasActiveRework) {
+    return true;
+  }
+
+  return false;
+}
+
 
 function isQueueItemPending(item) {
   if (!item) return false;
@@ -324,6 +380,7 @@ function openEditor(cfg, file) {
 async function dispatchDemand(api, cfg, state, demandId, { force = false, source = 'sync' } = {}) {
   const demand = await api.getDemand(demandId);
   if (!demand || !demand.id) return { skipped: true, reason: 'not_found' };
+  if (isDemandClosedForAi(demand)) return { skipped: true, reason: 'ai_skip:done_or_implemented' };
 
   const stageKey = stageKeyOf(demand);
   if (!stageKey) return { skipped: true, reason: `stage_not_dispatched:${demand.ai_stage}` };
@@ -390,7 +447,11 @@ async function dispatchDemand(api, cfg, state, demandId, { force = false, source
 module.exports = {
   STAGE_LABELS,
   AI_STAGE_LABELS,
+  APPROVAL_STATUS_LABELS,
+  approvalLabelOf,
   isQueueItemPending,
+  isDemandClosedForAi,
+  normalizeDemandTags,
   PIPELINE_STAGE_LABELS,
   STAGE_ACTIONS,
   stageKeyOf,

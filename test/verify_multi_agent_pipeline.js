@@ -11,6 +11,16 @@ const os = require('os');
 const path = require('path');
 const fs = require('fs');
 
+const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wepivot-test-multi-'));
+process.env.WEPIVOT_HOME = isolatedHome;
+process.on('exit', () => {
+  try {
+    fs.rmSync(isolatedHome, { recursive: true, force: true });
+  } catch (_err) {
+    /* ignore */
+  }
+});
+
 const { WepivotApi } = require('../src/api');
 const { stageKeyOf } = require('../src/tasks');
 const { resolveRoleConfig, DEFAULT_PIPELINE_ROLES } = require('../src/config/loader');

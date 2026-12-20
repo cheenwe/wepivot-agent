@@ -180,6 +180,11 @@ class WepivotApi {
     return this.request('POST', `/demands/${id}/human_reject`, { body: payload });
   }
 
+  // 独立写入审批备注（不改变 ai_stage，用于 AI 预审「建议驳回」缺口说明）
+  addApprovalNote(id, payload = {}) {
+    return this.request('POST', `/demands/${id}/approval_note`, { body: payload });
+  }
+
   // ---- 状态跃迁与监控干预 ----
   reportRun(payload) {
     return this.request('POST', '/runs', { body: payload, timeout: 15000 });

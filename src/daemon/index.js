@@ -6,12 +6,13 @@
 'use strict';
 
 const fs = require('fs');
+const path = require('path');
 const { WepivotApi } = require('../api');
 const { SseClient } = require('../api/sse_client');
-const { loadGlobalConfig, resolveRoleConfig, listProfiles, loadConfig } = require('../config/loader');
+const { HOME_DIR, loadGlobalConfig, resolveRoleConfig, listProfiles, loadConfig } = require('../config/loader');
 const { loadState, saveState, rememberEvent, acquireLock, releaseLock } = require('../state');
 const { syncOnce } = require('../sync');
-const { dispatchDemand } = require('../tasks');
+const { dispatchDemand, isDemandClosedForAi, AI_STAGE_LABELS } = require('../tasks');
 const { ensureRules } = require('../rules');
 const { analyzeDemand, killAgentProcesses } = require('../auto');
 const { implementDemand } = require('../runner/implementer');
@@ -23,6 +24,7 @@ const { FairConcurrencyGate, getNodeId, generateRunId, ensureRuntimeDirs } = req
 const { checkBudget } = require('../finops/tracker');
 const { flushReleased } = require('../release');
 const { describeAgent, toReportFields } = require('../runner/agent_identity');
+const { runApprovalReview } = require('../approval/review');
 
 function stamp() {
   const d = new Date();
@@ -36,7 +38,24 @@ function logger(name) {
   return (msg) => process.stdout.write(`[${stamp()}] [${name}] ${msg}\n`);
 }
 
-/** 启动自愈：释放上次进程崩溃/重启残留的运行中记录与平台锁 */
+const DAEMON_LOG_MAX_BYTES = 5 * 1024 * 1024;
+
+/** 守护进程日志原地轮转（launchd O_APPEND 下 copy+truncate 不丢句柄） */
+function rotateDaemonLogIfNeeded(logPath = path.join(HOME_DIR, 'logs', 'daemon.log')) {
+  try {
+    if (!fs.existsSync(logPath)) return false;
+    const stat = fs.statSync(logPath);
+    if (stat.size < DAEMON_LOG_MAX_BYTES) return false;
+    const backup = `${logPath}.1`;
+    fs.copyFileSync(logPath, backup);
+    fs.truncateSync(logPath, 0);
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
+/** 启动自愈：释放上次进程崩溃/重启残留的运行中记录、僵尸 AgentRun 与平台锁 */
 async function recoverStaleRuns(api, cfg, state, log) {
   const stale = [];
   for (const [id, entry] of Object.entries(state.queue || {})) {
@@ -50,10 +69,29 @@ async function recoverStaleRuns(api, cfg, state, log) {
     try {
       const demand = await api.getDemand(item.id);
       const entry = state.queue[String(item.id)] || {};
+      const runRecord = entry[item.kind] || {};
       const stage = String((demand && demand.ai_stage) || '');
       if (['analyzing', 'implementing'].includes(stage)) {
         await api.release(item.id, '守护进程重启，释放上次中断的运行');
         log(`#${item.id} 上次${item.kind === 'impl' ? '实施' : '分析'}中断（阶段 ${stage}），已释放认领`);
+      }
+      if (runRecord.run_id) {
+        try {
+          await api.reportRun({
+            run_id: runRecord.run_id,
+            project_uuid: cfg.project_uuid || (demand && demand.project_uuid) || '',
+            demand_id: Number(item.id),
+            node_id: getNodeId(),
+            stage: item.kind === 'impl' ? 'implementation' : 'analysis',
+            status: 'cancelled',
+            failure_category: 'CANCELLED',
+            error_snippet: '守护进程重启，上次中断运行已自动收敛关闭',
+            finished_at: new Date().toISOString()
+          });
+          log(`#${item.id} 已收敛中断的运行记录 ${runRecord.run_id} → cancelled`);
+        } catch (reportErr) {
+          log(`#${item.id} 收敛中断运行记录 ${runRecord.run_id} 失败：${reportErr.message}`);
+        }
       }
       if (item.kind === 'impl') {
         entry.impl = { ...(entry.impl || {}), status: 'failed', reason: 'interrupted' };
@@ -86,6 +124,7 @@ function createProfileWorker(cfg, gate) {
   const runGated = (fn) => gate.run(cfg.name, projectLimit, fn);
   const autoPending = new Set();
   const implPending = new Set();
+  const approvalPending = new Set();
   const roleStagePending = new Set();
   const roleStageCooldown = new Map();
   const roleStageFailures = new Map();
@@ -161,12 +200,26 @@ function createProfileWorker(cfg, gate) {
       entry.auto = { ...entry.auto, status: 'retrying' };
     }
 
+    let analysisApproved = false;
     autoPending.add(key);
     runGated(async () => {
         try {
           if (!force && !(await checkBudgetOrTrip(demandId, 'analysis'))) return;
           const demand = await api.getDemand(demandId);
           if (!demand) return;
+          // 已完成 / 已打「已实施」标签：不再重复分析
+          if (!force && isDemandClosedForAi(demand)) {
+            const closedEntry = state.queue[String(demandId)];
+            if (closedEntry) {
+              closedEntry.acked = true;
+              closedEntry.ack_note = '需求已完成或已标记「已实施」，AI 跳过';
+              closedEntry.ai_stage = 'completed';
+              closedEntry.ai_stage_label = AI_STAGE_LABELS.completed || '已实施';
+              saveState(cfg.name, state);
+            }
+            log(`#${demandId} 已完成或已标记「已实施」，跳过自动分析`);
+            return;
+          }
           if (!force && !['pending_analysis', 'rejected'].includes(String(demand.ai_stage))) return;
           let resolvedCard = cardFile || (state.queue[key] && state.queue[key].card);
           if (!resolvedCard) {
@@ -180,6 +233,7 @@ function createProfileWorker(cfg, gate) {
             force
           });
           if (out && out.ok) {
+            analysisApproved = true;
             log(`#${demandId} 自动分析完成`);
             sendAlert(cfg, {
               level: 'info',
@@ -208,10 +262,67 @@ function createProfileWorker(cfg, gate) {
           autoPending.delete(key);
         }
       })
+      .then(() => {
+        if (analysisApproved) scheduleApprovalReview(demandId, cardFile);
+      })
       .catch((err) => {
         autoPending.delete(key);
         log(`调度自动分析失败：#${demandId} ${err.message}`);
       });
+  };
+
+  const scheduleApprovalReview = (demandId, cardFile) => {
+    const roleCfg = resolveRoleConfig(cfg, 'approver');
+    if (!roleCfg || !roleCfg.enabled) return false;
+    const key = String(demandId);
+    if (approvalPending.has(key)) return true;
+    const entry = state.queue[key];
+    if (entry && entry.approval && ['approved', 'escalated'].includes(entry.approval.status)) {
+      return false;
+    }
+    approvalPending.add(key);
+    const dryRun = Boolean(roleCfg.dry_run);
+    runGated(async () => {
+        try {
+          const demand = await api.getDemand(demandId);
+          if (!demand) return;
+          if (String(demand.ai_stage) !== 'awaiting_approval') return;
+          const out = await runApprovalReview({ cfg, api, demand, log, state });
+          if (out && out.skipped) {
+            if (out.reason !== 'already_handled') {
+              log(`#${demandId} AI 审批跳过：${out.reason || 'unknown'}`);
+            }
+            return;
+          }
+          saveState(cfg.name, state);
+          if (out && out.status === 'approved') {
+            log(`#${demandId} AI 预审自动批准通过（低风险），进入自动实施`);
+            if (cfg.auto_implementation && cfg.auto_implementation.enabled) {
+              scheduleImplement(demandId, cardFile || (state.queue[key] && state.queue[key].card));
+            }
+          } else if (out && out.status === 'escalated') {
+            log(
+              `#${demandId} AI 预审转人工（${out.level || '-'}${out.dry_run ? '，dry_run' : ''}）：${(
+                out.reasons || []
+              ).join('；')}`
+            );
+          } else if (out && out.status === 'failed') {
+            log(`#${demandId} AI 预审未批准（${out.reason || 'failed'}）`);
+          }
+        } catch (err) {
+          log(`AI 审批异常：#${demandId} ${err.message}`);
+        } finally {
+          approvalPending.delete(key);
+        }
+      })
+      .catch((err) => {
+        approvalPending.delete(key);
+        log(`调度 AI 审批失败：#${demandId} ${err.message}`);
+      });
+    if (dryRun) {
+      log(`#${demandId} 已加入 AI 预审队列（dry_run=true，仅记录不自动批准）`);
+    }
+    return true;
   };
 
   const scheduleImplement = (demandId, cardFile, { overrideModel = '', force = false } = {}) => {
@@ -234,6 +345,19 @@ function createProfileWorker(cfg, gate) {
           if (!force && !(await checkBudgetOrTrip(demandId, 'implementation'))) return;
           const demand = await api.getDemand(demandId);
           if (!demand) return;
+          // 已完成 / 已打「已实施」标签：不再重复实施
+          if (!force && isDemandClosedForAi(demand)) {
+            const closedEntry = state.queue[String(demandId)];
+            if (closedEntry) {
+              closedEntry.acked = true;
+              closedEntry.ack_note = '需求已完成或已标记「已实施」，AI 跳过';
+              closedEntry.ai_stage = 'completed';
+              closedEntry.ai_stage_label = AI_STAGE_LABELS.completed || '已实施';
+              saveState(cfg.name, state);
+            }
+            log(`#${demandId} 已完成或已标记「已实施」，跳过自动实施`);
+            return;
+          }
           const stage = String(demand.ai_stage);
           if (!force && stage !== 'approved' && !(stage === 'implementing' && demand.ai_lock_expired)) return;
           let resolvedCard = cardFile || (state.queue[key] && state.queue[key].card);
@@ -321,7 +445,19 @@ function createProfileWorker(cfg, gate) {
             roleStageCooldown.set(key, Date.now() + ROLE_STAGE_COOLDOWN_MS);
             log(`#${demandId} [${role}/${stage}] 多角色阶段执行完成`);
           } else if (out && out.skipped) {
-            roleStageCooldown.set(key, Date.now() + ROLE_STAGE_COOLDOWN_MS);
+            if (out.status === 429 || out.handedToHuman) {
+              const entry = state.queue && state.queue[String(demandId)];
+              if (entry) {
+                entry.pipeline_stage = 'handed_to_human';
+                entry.acked = true;
+                entry.ack_note = `平台熔断转人工：${String(out.reason || '').slice(0, 140)}`;
+                saveState(cfg.name, state);
+              }
+              roleStageCooldown.set(key, Date.now() + 30 * 60 * 1000);
+              log(`#${demandId} [${role}/${stage}] 已同步本地状态为 handed_to_human，暂停自动认领`);
+            } else {
+              roleStageCooldown.set(key, Date.now() + ROLE_STAGE_COOLDOWN_MS);
+            }
           } else if (out) {
             const isConfigOrAuthErr = ['CLI_CONFIG_ERROR', 'AUTH_ERROR'].includes(String(out.failure_category || ''));
             const failures = (roleStageFailures.get(key) || 0) + 1;
@@ -362,9 +498,35 @@ function createProfileWorker(cfg, gate) {
   };
 
   const scheduleQueued = () => {
+    let closedMarked = false;
     for (const [id, entry] of Object.entries(state.queue || {})) {
       if (!entry) continue;
+      // 工作流已完成 / 已关闭：本地 AI 阶段直接归为「已实施」，不再自动分析或实施
+      const closeStatus = String(entry.status || '').toLowerCase();
+      const closeLabel = String(entry.status_label || '').trim();
+      const closed =
+        ['done', 'closed', 'completed', 'cancelled', 'canceled'].includes(closeStatus) ||
+        ['已完成', '已关闭', '已取消'].includes(closeLabel) ||
+        String(entry.pipeline_stage || '').toLowerCase() === 'done';
+      if (closed) {
+        if (entry.ai_stage !== 'completed') {
+          entry.ai_stage = 'completed';
+          entry.ai_stage_label = AI_STAGE_LABELS.completed || '已实施';
+          entry.acked = true;
+          entry.ack_note = '需求已完成，AI 跳过';
+          closedMarked = true;
+        }
+        continue;
+      }
       const pStage = String(entry.pipeline_stage || '');
+      if (pStage === 'handed_to_human') {
+        continue;
+      }
+      // AI 业务审批兜底调度：分析完成待批准且尚未审批过时补调度
+      if (String(entry.ai_stage || '') === 'awaiting_approval' && !entry.approval) {
+        scheduleApprovalReview(id, entry.card);
+        continue;
+      }
       // 多角色流水线阶段兜底调度（Daemon 重启或 SSE 漏帧时自动续跑）
       if (pStage === 'qa_verify') {
         scheduleRoleStage(id, { stage: 'qa_verify', role: 'qa' });
@@ -410,6 +572,7 @@ function createProfileWorker(cfg, gate) {
         scheduleImplement(id, entry.card);
       }
     }
+    if (closedMarked) saveState(cfg.name, state);
   };
 
   const refreshRulesIfNeeded = async (force = false) => {
@@ -544,6 +707,13 @@ function createProfileWorker(cfg, gate) {
       }
     } catch (err) {
       if (err && err.status === 429) {
+        const entry = state.queue && state.queue[String(demandId)];
+        if (entry) {
+          entry.pipeline_stage = 'handed_to_human';
+          entry.acked = true;
+          entry.ack_note = `平台熔断转人工：${String(err.message || '').slice(0, 140)}`;
+          saveState(cfg.name, state);
+        }
         log(`[sse] #${demandId} 触发平台预算/熔断保护（429），已转人工：${err.message}`);
         sendAlert(cfg, {
           level: 'error',
@@ -696,6 +866,9 @@ function createProfileWorker(cfg, gate) {
  * - 共享相同 domain + token 的多项目 Profile 合并复用 1 条 SSE 长连接
  */
 async function runDaemons(configs) {
+  rotateDaemonLogIfNeeded();
+  const logRotateTimer = setInterval(() => rotateDaemonLogIfNeeded(), 60 * 60 * 1000);
+  if (typeof logRotateTimer.unref === 'function') logRotateTimer.unref();
   const globalCfg = loadGlobalConfig();
   const maxConcurrent = Number(globalCfg.max_concurrent_agents) || 3;
   const perProjectMax = Number(globalCfg.max_concurrent_per_project) || 2;
@@ -991,4 +1164,4 @@ async function runDaemons(configs) {
   }
 }
 
-module.exports = { runDaemons, createProfileWorker };
+module.exports = { runDaemons, createProfileWorker, rotateDaemonLogIfNeeded };

@@ -103,6 +103,7 @@ ${repoLayoutLine ? `\n> ${repoLayoutLine}（请在对应子仓库真实改码，
 - 允许并必须使用本地工具：读文件、搜索代码、打开下面的本地截图与附件、执行构建/测试命令。
 - 禁止调用平台开放接口与 wepivot_* MCP 工具（认领、工时、回传全部由外部运行器负责）。
 - 禁止 git commit / git push / 切换分支 / 打 tag / 发版（分支提交由外部 worktree 运行器统一托管），禁止改动 CI 与部署密钥。
+- 禁止在临时 git worktree 中执行 \`pnpm install\` / \`npm install\` / \`yarn install\`（\`node_modules\` 已从主仓库软链共享，重新安装会破坏软链并污染主仓库）；确有缺失依赖时请在说明中记录。
 - 禁止修改数据库结构，除非批准清单明确要求迁移；不得写占位实现、mock 通过或注释掉校验。
 - 必须真实执行语法检查、单元测试或构建，并把真实命令与输出写进 tests；禁止虚构通过。
 - **交付前一次性自查清单（防客户/QA 驳回，务必逐项核对）**：
@@ -1252,9 +1253,10 @@ async function implementDemand(
         ? `${cfg.label || cfg.name}（${agentMeta.agent_label}）`
         : cfg.label || cfg.name
     };
+    let completeRes = null;
     try {
       try {
-        await api.completeImplementation(demand.id, completePayload);
+        completeRes = await api.completeImplementation(demand.id, completePayload);
       } catch (completeErr) {
         // 平台对超长 artifacts（diff_patch 等）可能直接 500：降级为精简 payload 再回传一次，避免完成结果丢失
         const status = Number(completeErr && completeErr.status) || 0;
@@ -1274,7 +1276,7 @@ async function implementDemand(
             }))
           }
         };
-        await api.completeImplementation(demand.id, slim);
+        completeRes = await api.completeImplementation(demand.id, slim);
       }
     } catch (err) {
       try {
@@ -1319,6 +1321,25 @@ async function implementDemand(
       });
       log(`#${demand.id} 实施结果回传失败：${err.message}`);
       return { ok: false, reason: 'complete_failed', run_id: runId, error: err.message };
+    }
+
+    // 仅在无后续 QA/Review/发版流水线时才自动打「已实施」标签，避免打回后死锁二轮修复
+    const nextPipelineStage = String(
+      (completeRes && completeRes.demand && completeRes.demand.pipeline_stage) || ''
+    ).toLowerCase();
+    const hasDownstreamPipeline = ['coding', 'qa_verify', 'review', 'merge_deploy', 'ci', 'distill'].includes(
+      nextPipelineStage
+    );
+    const pipelineRoles = (cfg && cfg.pipeline_roles) || {};
+    const hasDownstreamRoles = ['qa', 'reviewer', 'releaser'].some(
+      (r) => pipelineRoles[r] && pipelineRoles[r].enabled
+    );
+    if (!hasDownstreamPipeline && !hasDownstreamRoles) {
+      try {
+        await api.addDemandTags(demand.id, ['已实施']);
+      } catch (tagErr) {
+        log(`#${demand.id} 追加「已实施」标签失败：${tagErr.message}`);
+      }
     }
 
     const finishedIso = at();

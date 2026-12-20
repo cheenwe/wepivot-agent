@@ -76,7 +76,9 @@ const DEFAULT_PIPELINE_ROLES = {
   coder: { ...PIPELINE_ROLE_DEFAULTS, agent: 'deepseek', timeout_minutes: 60 },
   qa: { ...PIPELINE_ROLE_DEFAULTS, agent: 'cursor', timeout_minutes: 15 },
   reviewer: { ...PIPELINE_ROLE_DEFAULTS, agent: 'gemini', timeout_minutes: 15 },
-  releaser: { ...PIPELINE_ROLE_DEFAULTS, agent: 'trae', timeout_minutes: 10, auto_confirm: false }
+  releaser: { ...PIPELINE_ROLE_DEFAULTS, agent: 'trae', timeout_minutes: 10, auto_confirm: false },
+  // 业务预审官：默认关闭；dry_run 默认开启（只做预审结论与建议标签，不自动批准）
+  approver: { ...PIPELINE_ROLE_DEFAULTS, agent: 'cursor', timeout_minutes: 10, dry_run: true }
 };
 
 const SHARED_DEFAULTS = {
@@ -157,14 +159,28 @@ function resolveRoleConfig(cfg, role) {
   const key = String(role || '').trim().toLowerCase();
   const base = (cfg && cfg.pipeline_roles && cfg.pipeline_roles[key]) || {};
   const merged = deepMerge(DEFAULT_PIPELINE_ROLES[key] || PIPELINE_ROLE_DEFAULTS, base);
-  if (!merged.token && cfg && cfg.token) merged.token = cfg.token;
-  if (!merged.command) {
-    if (key === 'analyst' && cfg && cfg.auto_analysis && cfg.auto_analysis.command) {
-      merged.command = cfg.auto_analysis.command;
-      if (cfg.auto_analysis.enabled) merged.enabled = true;
-    } else if (key === 'coder' && cfg && cfg.auto_implementation && cfg.auto_implementation.command) {
-      merged.command = cfg.auto_implementation.command;
-      if (cfg.auto_implementation.enabled) merged.enabled = true;
+  if (key === 'approver') {
+    // approver 必须使用平台「仅人工审批」专用 Token：profile 配置优先，环境变量兜底，绝不复用主 Token
+    if (!merged.token) merged.token = String(process.env.WEPIVOT_APPROVER_TOKEN || '').trim();
+    if (!merged.command) {
+      const analyst = (cfg && cfg.pipeline_roles && cfg.pipeline_roles.analyst) || {};
+      if (analyst.command) {
+        merged.command = analyst.command;
+        if (!merged.agent && analyst.agent) merged.agent = analyst.agent;
+      } else if (cfg && cfg.auto_analysis && cfg.auto_analysis.command) {
+        merged.command = cfg.auto_analysis.command;
+      }
+    }
+  } else {
+    if (!merged.token && cfg && cfg.token) merged.token = cfg.token;
+    if (!merged.command) {
+      if (key === 'analyst' && cfg && cfg.auto_analysis && cfg.auto_analysis.command) {
+        merged.command = cfg.auto_analysis.command;
+        if (cfg.auto_analysis.enabled) merged.enabled = true;
+      } else if (key === 'coder' && cfg && cfg.auto_implementation && cfg.auto_implementation.command) {
+        merged.command = cfg.auto_implementation.command;
+        if (cfg.auto_implementation.enabled) merged.enabled = true;
+      }
     }
   }
   return merged;

@@ -42,7 +42,7 @@ function parseStructuredJson(output) {
   return null;
 }
 
-function buildRolePrompt({ stage, role, demand, injectedKnowledge, diffArtifacts, mention }) {
+function buildRolePrompt({ stage, role, demand, injectedKnowledge, diffArtifacts, mention, rule }) {
   const untrusted = wrapUntrustedDemand(
     `标题：${demand.title || ''}\n\n描述：\n${demand.content || ''}`,
     'demand'
@@ -165,6 +165,36 @@ function buildRolePrompt({ stage, role, demand, injectedKnowledge, diffArtifacts
       '}',
       '```'
     );
+  } else if (stage === 'approval') {
+    const ruleSignals = rule && typeof rule === 'object'
+      ? {
+          level: rule.level,
+          autoApprove: rule.autoApprove,
+          reasons: rule.reasons || [],
+          signals: rule.signals || {}
+        }
+      : {};
+    commonHeader.push(
+      '## 你的唯一职责（业务预审复核 / approver）',
+      '1. 你是只读业务预审官：严禁修改任何代码、提交、调用平台开放接口或 wepivot_* 工具。',
+      '2. 依据下方「确定性规则分级结果」与需求原文、分析文档、拟改造清单复核风险；规则可批准，你只能否决（veto），不能把规则判为高风险的需求升为低风险。',
+      '3. 只要存在业务、数据、权限、资金、安全、范围或验收标准方面的疑虑，必须输出 `"veto": true` 或非 low 的 `risk_level` 转人工。',
+      '',
+      '## 确定性规则分级结果',
+      '```json',
+      JSON.stringify(ruleSignals, null, 2),
+      '```',
+      '',
+      '4. 在回答末尾**必须**输出一个合法的 ```json 代码块，格式如下：',
+      '```json',
+      '{',
+      '  "veto": false,',
+      '  "risk_level": "low",',
+      '  "reasons": ["单模块前端文案，2 个文件，无 DB/权限/资金变更"],',
+      '  "conditions": ["上线后回归该页面文案"]',
+      '}',
+      '```'
+    );
   } else if (mention) {
     commonHeader.push(
       '## 协作 @会诊请求',
@@ -197,6 +227,13 @@ function validateRoleContract(stage, parsed) {
   } else if (stage === 'merge_deploy') {
     if (!['confirmed', 'rejected'].includes(parsed.decision)) {
       return 'Releaser 输出缺少 decision（confirmed / rejected）';
+    }
+  } else if (stage === 'approval') {
+    if (typeof parsed.veto !== 'boolean') {
+      return '审批输出缺少 veto（boolean）';
+    }
+    if (!parsed.risk_level || typeof parsed.risk_level !== 'string') {
+      return '审批输出缺少 risk_level（low / medium / high）';
     }
   }
   return '';
@@ -275,7 +312,12 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
     } catch (err) {
       if (err && (err.status === 409 || err.status === 403 || err.status === 429)) {
         log(`#${demandId} [${role}/${stage}] 认领跳过（HTTP ${err.status}）：${err.message}`);
-        return { skipped: true, status: err.status, reason: err.message };
+        return {
+          skipped: true,
+          status: err.status,
+          handedToHuman: err.status === 429,
+          reason: err.message
+        };
       }
       throw err;
     }
@@ -300,8 +342,8 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
       ...toReportFields({ ...agentMeta, agent: roleCfg.agent || agentMeta.agent }),
       started_at: startedAtIso
     });
-  } catch (_err) {
-    /* ignore */
+  } catch (err) {
+    log(`#${demandId} [${role}/${stage}] 上报 AgentRun(running) 失败：${err.message}`);
   }
 
   // 3. 复用需求专属 worktree，采集 diff 供 QA / Review / Release 检视
@@ -382,7 +424,9 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         error_snippet: emptyReason,
         started_at: startedAtIso,
         finished_at: new Date().toISOString()
-      }).catch(() => {});
+      }).catch((err) => {
+        log(`#${demandId} [${role}/${stage}] 上报 AgentRun(empty_diff) 失败：${err.message}`);
+      });
       if (!submitResult) {
         await releaseStageClaim(roleApi, cfg, demandId, stage, role, log, emptyReason);
       }
@@ -504,7 +548,9 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         error_snippet: lastErrorSnippet,
         started_at: startedAtIso,
         finished_at: new Date().toISOString()
-      }).catch(() => {});
+      }).catch((err) => {
+        log(`#${demandId} [${role}/${stage}] 上报 AgentRun(failed) 失败：${err.message}`);
+      });
       await releaseStageClaim(roleApi, cfg, demandId, stage, role, log, lastErrorSnippet);
       return { ok: false, failure_category: lastFailureCategory, error: lastErrorSnippet };
     }
@@ -578,7 +624,21 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
       ...toReportFields({ ...(execRes.agent || agentMeta), agent: roleCfg.agent || (execRes.agent && execRes.agent.agent) }),
       started_at: startedAtIso,
       finished_at: new Date().toISOString()
-    }).catch(() => {});
+    }).catch((err) => {
+      log(`#${demandId} [${role}/${stage}] 上报 AgentRun(succeeded) 失败：${err.message}`);
+    });
+
+    // 流水线真正完成（done）后补打「已实施」标签
+    const finalPipelineStage = String(
+      (submitResult && submitResult.demand && submitResult.demand.pipeline_stage) || ''
+    ).toLowerCase();
+    if (finalPipelineStage === 'done' || stage === 'distill') {
+      try {
+        await roleApi.addDemandTags(demandId, ['已实施']);
+      } catch (tagErr) {
+        log(`#${demandId} [${role}/${stage}] 追加「已实施」标签失败：${tagErr.message}`);
+      }
+    }
 
     log(`#${demandId} [${role}/${stage}] 执行完成（${Math.round(totalDurationMs / 1000)}s，尝试 ${usedAttempts} 次）`);
     return { ok: true, runId, result: submitResult };

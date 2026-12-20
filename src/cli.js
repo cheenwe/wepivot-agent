@@ -26,12 +26,13 @@ const {
 const { WepivotApi } = require('./api');
 const { loadState, saveState, readPid, isRunning, stopProfile } = require('./state');
 const { syncOnce } = require('./sync');
-const { dispatchDemand, AI_STAGE_LABELS, isQueueItemPending } = require('./tasks');
+const { dispatchDemand, AI_STAGE_LABELS, approvalLabelOf, isQueueItemPending } = require('./tasks');
 const { runDaemons } = require('./daemon');
 const { analyzeDemand } = require('./auto');
 const { implementDemand } = require('./implement');
 const { readAlerts, alertsFile } = require('./alerts');
 const { checkBudget, formatTokens, formatDurationMs } = require('./finops/tracker');
+const { getTodayApprovalStats } = require('./approval/stats');
 const { cmdInstall, cmdService } = require('./commands/service');
 const { cmdEval, cmdLessons } = require('./commands/eval');
 const { cmdRole, formatRolesSummary } = require('./commands/role');
@@ -87,8 +88,9 @@ function help() {
   wepivot reject --id <id> [--note "修改意见"]  人工提出修改意见并驳回重析（需 WEPIVOT_APPROVER_TOKEN）
   wepivot rules [--refresh] [--json] [--profile <name>]
                                              拉取/查看平台下发的 Agent 规则（连接后第一步）
-  wepivot role list|set|test [role] [--enable|--disable] [--agent <name>] [--model <m>] [--token <wpat_xxx>] [--command "<cmd>"] [--auto-confirm on|off]
-                                             管理 5 岗位多 Agent 独立 Token 与执行器（analyst/coder/qa/reviewer/releaser）
+  wepivot role list|set|test [role] [--enable|--disable] [--agent <name>] [--model <m>] [--token <wpat_xxx>] [--command "<cmd>"] [--auto-confirm on|off] [--dry-run on|off]
+                                             管理多岗位多 Agent 独立 Token 与执行器（analyst/coder/qa/reviewer/releaser/approver）
+                                             approver 用于 AI 业务预审，必须使用平台「仅人工审批」专用 Token（不可复用主 Token）；默认 dry_run=true
   wepivot status [--profile <name>] [--json]
   wepivot ping [--profile <name>]
   wepivot sync [--profile <name>] [--force]
@@ -828,6 +830,17 @@ function cmdStatus(flags) {
   console.log(
     `  预算状态：${finops.budget_status}${finops.budget_reason ? ` — ${finops.budget_reason}` : ''}`
   );
+  const approvalStats = getTodayApprovalStats(cfg.name);
+  if (approvalStats.total > 0 || approvalStats.overturned > 0) {
+    const pct = (v) => `${(Number(v || 0) * 100).toFixed(1)}%`;
+    console.log(
+      `  今日审批：共 ${approvalStats.total}（自动批准 ${approvalStats.auto_approved} / ${pct(
+        approvalStats.auto_approve_rate
+      )}，转人工 ${approvalStats.escalated}，建议驳回 ${approvalStats.suggested_reject}，干跑 ${
+        approvalStats.dry_run
+      }，误判退回 ${approvalStats.overturned} / ${pct(approvalStats.false_positive_rate)}）`
+    );
+  }
   console.log(`  自动分析：${cfg.auto_analysis && cfg.auto_analysis.enabled ? '已开启' : '未开启'}`);
   console.log(
     `  并发上限：全局 ${cfg.max_concurrent_agents || 3} / 单项目 ${cfg.max_concurrent_per_project || 2}`
@@ -886,7 +899,8 @@ function cmdQueue(flags) {
     .map((item) => ({
       ...item,
       ai_stage_label:
-        item.ai_stage_label || AI_STAGE_LABELS[item.ai_stage] || item.ai_stage || ''
+        item.ai_stage_label || AI_STAGE_LABELS[item.ai_stage] || item.ai_stage || '',
+      approval_label: approvalLabelOf(item.approval)
     }));
 
   if (flags.json) {
@@ -898,8 +912,9 @@ function cmdQueue(flags) {
     return;
   }
   for (const item of items) {
+    const approvalTag = item.approval_label ? `（${item.approval_label}）` : '';
     console.log(
-      `${item.acked ? '✓' : '•'} #${item.id} ${item.code || ''} [${item.ai_stage_label || item.stage}] ${item.title || ''} → ${item.card}`
+      `${item.acked ? '✓' : '•'} #${item.id} ${item.code || ''} [${item.ai_stage_label || item.stage}]${approvalTag} ${item.title || ''} → ${item.card}`
     );
   }
 }

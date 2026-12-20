@@ -150,7 +150,7 @@ function pruneOrphanWorktrees(profile, workspace, { maxAgeMs = 4 * 60 * 60 * 100
 }
 
 /** 将主工作区的依赖目录（如 node_modules）安全软链至 worktree，保障 verify_commands 可运行 */
-function linkDependenciesIntoWorktree(repoDir, worktreeDir, worktreeLinks = []) {
+function linkDependenciesIntoWorktree(repoDir, worktreeDir, worktreeLinks = [], { log = () => {}, demandId = '' } = {}) {
   const defaults = ['node_modules'];
   const list = Array.from(new Set([...defaults, ...(Array.isArray(worktreeLinks) ? worktreeLinks : [])])).filter(
     Boolean
@@ -158,7 +158,19 @@ function linkDependenciesIntoWorktree(repoDir, worktreeDir, worktreeLinks = []) 
   for (const rel of list) {
     const src = path.join(repoDir, rel);
     const dst = path.join(worktreeDir, rel);
-    if (!fs.existsSync(src) || fs.existsSync(dst)) continue;
+    if (fs.existsSync(dst)) continue;
+    let lstat = null;
+    try {
+      lstat = fs.lstatSync(src);
+    } catch (_err) {
+      continue;
+    }
+    if (!fs.existsSync(src)) {
+      if (lstat.isSymbolicLink()) {
+        log(`#${demandId || '-'} 警告：主仓库依赖软链已损坏（跳过软链）：${src}`);
+      }
+      continue;
+    }
     try {
       ensureDir(path.dirname(dst));
       fs.symlinkSync(src, dst);
@@ -394,20 +406,22 @@ function createWorktreeSandbox({
     }
   }
 
-  const attachRepoWorktree = (repoDir, wtDir) => {
+  const reusedRepos = [];
+  const copiedSummaries = [];
+  const attachRepoWorktree = (repoDir, wtDir, relLabel = '') => {
     runGit(repoDir, ['worktree', 'prune']);
     // 关键修复：二轮完善时若 feat/wepivot-<id> 已存在，直接检出原分支保留一轮未合并提交，绝不用 -B 覆盖！
     if (preserveExistingBranch && branchExists(repoDir, branch)) {
       runGit(repoDir, ['worktree', 'add', wtDir, branch]);
-      log(`#${demandId} 复用已有分支 ${branch} 继续增量完善（保留前序提交）`);
+      reusedRepos.push(relLabel || path.basename(wtDir));
     } else {
       const baseRef = resolveBaseRef(repoDir, baseBranch);
       runGit(repoDir, ['worktree', 'add', '-b', branch, wtDir, baseRef]);
     }
-    linkDependenciesIntoWorktree(repoDir, wtDir, worktreeLinks);
+    linkDependenciesIntoWorktree(repoDir, wtDir, worktreeLinks, { log, demandId });
     const copied = copyLocalConfigsIntoWorktree(repoDir, wtDir, worktreeCopy);
     if (copied.length) {
-      log(`#${demandId} 已复制本地配置到 ${path.basename(wtDir)} 工作树：${copied.join('、')}`);
+      copiedSummaries.push(`${relLabel || path.basename(wtDir)}(${copied.join('、')})`);
     }
   };
 
@@ -415,13 +429,13 @@ function createWorktreeSandbox({
   const linkedTopLevel = [];
   try {
     if (repos.length === 1 && repos[0].relPath === '') {
-      attachRepoWorktree(repos[0].repoDir, sandboxRoot);
+      attachRepoWorktree(repos[0].repoDir, sandboxRoot, '');
       createdEntries.push({ repoDir: repos[0].repoDir, worktreeDir: sandboxRoot, relPath: '', branch });
     } else {
       ensureDir(sandboxRoot);
       for (const repo of repos) {
         const wtDir = path.join(sandboxRoot, repo.relPath);
-        attachRepoWorktree(repo.repoDir, wtDir);
+        attachRepoWorktree(repo.repoDir, wtDir, repo.relPath);
         createdEntries.push({ repoDir: repo.repoDir, worktreeDir: wtDir, relPath: repo.relPath, branch });
       }
       try {
@@ -456,6 +470,12 @@ function createWorktreeSandbox({
       }
     }
 
+    if (reusedRepos.length) {
+      log(`#${demandId} 复用已有分支 ${branch}（${reusedRepos.join('、')}）`);
+    }
+    if (copiedSummaries.length) {
+      log(`#${demandId} 已复制本地配置：${copiedSummaries.join('；')}`);
+    }
     log(`#${demandId} 已创建隔离 git worktree：${sandboxRoot}（分支 ${branch}）`);
   } catch (err) {
     for (const entry of createdEntries) {

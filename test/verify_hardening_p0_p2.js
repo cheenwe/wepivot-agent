@@ -6,6 +6,16 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wepivot-test-hardening-'));
+process.env.WEPIVOT_HOME = isolatedHome;
+process.on('exit', () => {
+  try {
+    fs.rmSync(isolatedHome, { recursive: true, force: true });
+  } catch (_err) {
+    /* ignore */
+  }
+});
+
 const {
   buildSafeSpawnSpec,
   classifyFailure,
@@ -21,8 +31,11 @@ const {
   stageKeyOf,
   fingerprintOf,
   formatCorrections,
-  renderCard
+  renderCard,
+  isDemandClosedForAi
 } = require('../src/tasks');
+const { rotateDaemonLogIfNeeded } = require('../src/daemon');
+const { sendAlert } = require('../src/alerts');
 const {
   analyzeDemand,
   buildPrompt,
@@ -254,6 +267,38 @@ async function main() {
   const onlyLessonsDiff = collectDiffArtifacts([{ worktreeDir: gitRepoDir, relPath: '' }], { baseRef: 'HEAD~1' });
   assert.deepStrictEqual(onlyLessonsDiff.changed_files, ['.wepivot/lessons.md']);
   assert.deepStrictEqual(onlyLessonsDiff.business_files, []);
+
+  // 10. isDemandClosedForAi 放行被 QA/Review 打回的「已实施」需求，拦住 done / handed_to_human
+  assert.strictEqual(
+    isDemandClosedForAi({ status: 'in_progress', tags: ['已实施'], pipeline_stage: '', ai_stage: 'approved' }),
+    true
+  );
+  assert.strictEqual(
+    isDemandClosedForAi({ status: 'in_progress', tags: ['已实施'], pipeline_stage: 'coding', qa_status: 'rejected', ai_stage: 'approved' }),
+    false
+  );
+  assert.strictEqual(
+    isDemandClosedForAi({ status: 'in_progress', tags: ['已实施'], pipeline_stage: 'coding', corrections: [{ source: 'qa' }], ai_stage: 'approved' }),
+    false
+  );
+  assert.strictEqual(
+    isDemandClosedForAi({ status: 'in_progress', tags: [], pipeline_stage: 'handed_to_human', ai_stage: 'approved' }),
+    true
+  );
+
+  // 11. daemon.log 原地轮转与 alerts.js 遵守 WEPIVOT_HOME 隔离
+  const fakeLog = path.join(tmpDir, 'daemon.log');
+  fs.writeFileSync(fakeLog, Buffer.alloc(6 * 1024 * 1024, 'x'));
+  assert.strictEqual(rotateDaemonLogIfNeeded(fakeLog), true);
+  assert.strictEqual(fs.statSync(fakeLog).size, 0);
+  assert.strictEqual(fs.statSync(`${fakeLog}.1`).size, 6 * 1024 * 1024);
+
+  sendAlert({ name: 'isolation-check', notify: { desktop: false, min_interval_minutes: 0 } }, {
+    level: 'info',
+    title: 'isolated alert',
+    message: 'should land inside WEPIVOT_HOME'
+  });
+  assert.strictEqual(fs.existsSync(path.join(isolatedHome, 'alerts-isolation-check.jsonl')), true);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
   console.log('PASS verify_hardening_p0_p2 (all P0/P1/P2 assertions green)');
