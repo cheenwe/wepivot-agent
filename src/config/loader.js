@@ -225,7 +225,8 @@ function loadGlobalConfig() {
     poll: raw.poll,
     sync_interval_ms: raw.sync_interval_ms,
     stages: raw.stages,
-    inbox_root: raw.inbox_root
+    inbox_root: raw.inbox_root,
+    pipeline_roles: raw.pipeline_roles && typeof raw.pipeline_roles === 'object' ? raw.pipeline_roles : {}
   });
   return merged;
 }
@@ -244,6 +245,9 @@ function saveGlobalConfig(globalCfg) {
     stages: globalCfg.stages || SHARED_DEFAULTS.stages,
     inbox_root: globalCfg.inbox_root || SHARED_DEFAULTS.inbox_root
   };
+  if (globalCfg.pipeline_roles && typeof globalCfg.pipeline_roles === 'object' && Object.keys(globalCfg.pipeline_roles).length) {
+    clean.pipeline_roles = globalCfg.pipeline_roles;
+  }
   atomicWriteJson(CONFIG_PATH, clean, 0o600);
   return clean;
 }
@@ -444,6 +448,39 @@ function resolveProfileName(raw, { profile, workspace } = {}) {
   return keys[0] || '';
 }
 
+/**
+ * 合并全局共享 pipeline_roles（config.json）与单项目覆盖配置：
+ * - 单项目显式配置了 token / command 时优先使用项目值
+ * - 单项目未配置 token 且未配置 command（且未显式 override_disabled=true）时自动继承全局共享角色池，
+ *   避免多项目重复填写 5 个岗位密钥与 CLI 命令
+ */
+function mergePipelineRoles(globalRoles = {}, profileRoles = {}) {
+  const out = {};
+  const keys = Array.from(
+    new Set([
+      ...Object.keys(DEFAULT_PIPELINE_ROLES),
+      ...Object.keys(globalRoles || {}),
+      ...Object.keys(profileRoles || {})
+    ])
+  );
+  for (const key of keys) {
+    const def = DEFAULT_PIPELINE_ROLES[key] || PIPELINE_ROLE_DEFAULTS;
+    const g = (globalRoles && globalRoles[key]) || {};
+    const p = (profileRoles && profileRoles[key]) || {};
+    const merged = deepMerge(deepMerge(def, g), p);
+    const hasOwnOverride = Boolean(p.token || p.command);
+    if (!hasOwnOverride && p.override_disabled !== true && g.enabled === true) {
+      merged.enabled = true;
+      if (g.auto_confirm === true) merged.auto_confirm = true;
+    }
+    if (!hasOwnOverride && g.dry_run !== undefined && p.dry_run === undefined) {
+      merged.dry_run = g.dry_run;
+    }
+    out[key] = merged;
+  }
+  return out;
+}
+
 /** 解析出单个连接的完整三层合并配置 */
 function loadConfig({ profile, workspace } = {}) {
   const raw = loadRaw();
@@ -474,6 +511,7 @@ function loadConfig({ profile, workspace } = {}) {
     },
     found
   );
+  cfg.pipeline_roles = mergePipelineRoles(raw.pipeline_roles || {}, found.pipeline_roles || {});
 
   // 若未明文配置 token 但配置了 keychain_account，从 macOS Keychain 读取
   if (!cfg.token && cfg.keychain_account) {
@@ -600,6 +638,7 @@ module.exports = {
   AUTO_IMPL_DEFAULTS,
   PIPELINE_ROLE_DEFAULTS,
   DEFAULT_PIPELINE_ROLES,
+  mergePipelineRoles,
   resolveRoleConfig,
   CONFIG_PATH,
   PROFILES_DIR,

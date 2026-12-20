@@ -23,7 +23,7 @@ process.on('exit', () => {
 
 const { WepivotApi } = require('../src/api');
 const { stageKeyOf } = require('../src/tasks');
-const { resolveRoleConfig, DEFAULT_PIPELINE_ROLES } = require('../src/config/loader');
+const { resolveRoleConfig, mergePipelineRoles, DEFAULT_PIPELINE_ROLES } = require('../src/config/loader');
 const { parseStructuredJson, buildRolePrompt } = require('../src/runner/stage_runner');
 const { createHandlers, TOOLS } = require('../src/mcp');
 const { createProfileWorker } = require('../src/daemon');
@@ -353,6 +353,24 @@ async function main() {
     for (const ev of ['demand.qa_verify', 'demand.qa_rejected', 'demand.review', 'demand.review_rejected', 'demand.merge_deploy']) {
       await worker.handleTaskDispatch({ event: ev, demand_id: 101 });
     }
+
+    // (k) 验证全局共享 pipeline_roles 自动继承与单项目覆盖
+    const mergedRoles = mergePipelineRoles(
+      {
+        qa: { enabled: true, token: 'wpat_global_qa', command: 'cursor-agent -p', agent: 'cursor' },
+        reviewer: { enabled: true, token: 'wpat_global_rev', command: 'cursor-agent -p', agent: 'cursor' },
+        releaser: { enabled: true, token: 'wpat_global_rel', command: 'cursor-agent -p', auto_confirm: true }
+      },
+      {
+        qa: { enabled: false, token: '', command: '' },
+        reviewer: { enabled: false, override_disabled: true },
+        releaser: { enabled: true, token: 'wpat_proj_rel', command: 'custom-rel' }
+      }
+    );
+    assert.strictEqual(mergedRoles.qa.enabled, true, '空项目配置应自动继承全局 qa');
+    assert.strictEqual(mergedRoles.qa.token, 'wpat_global_qa');
+    assert.strictEqual(mergedRoles.reviewer.enabled, false, '显式 override_disabled 应尊重项目禁用');
+    assert.strictEqual(mergedRoles.releaser.token, 'wpat_proj_rel', '项目独立 token 应覆盖全局');
 
     console.log(
       `PASS verify_multi_agent_pipeline (${recorded.length} role-scoped HTTP calls verified: RBAC 403, anti-self-review 409, triple-green gate 422/200, QA reject->fix loop, fast-track, circuit breaker, MCP & Daemon SSE all green)`
