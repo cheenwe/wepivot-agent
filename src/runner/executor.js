@@ -12,7 +12,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { ensureDir } = require('../config/loader');
 const { getRuntimePaths } = require('../daemon/scheduler');
-const { extractTokenUsage, recordUsage } = require('../finops/tracker');
+const { extractTokenUsage, normalizeUsageTelemetry, recordUsage } = require('../finops/tracker');
 const { describeAgent, describeAgentWithUsage } = require('./agent_identity');
 const { redactSecrets } = require('../security/redactor');
 
@@ -274,8 +274,21 @@ function parseCursorStreamOutput(rawOutput) {
       if (ev.usage && typeof ev.usage === 'object') {
         const input = Number(ev.usage.inputTokens || ev.usage.input_tokens || 0);
         const output = Number(ev.usage.outputTokens || ev.usage.output_tokens || 0);
-        if (input > 0 || output > 0) {
-          usage = { input_tokens: input, output_tokens: output, estimated: false };
+        const cacheRead = Number(
+          ev.usage.cacheReadTokens || ev.usage.cache_read_tokens || ev.usage.cache_read_input_tokens || 0
+        );
+        const cacheWrite = Number(
+          ev.usage.cacheWriteTokens || ev.usage.cache_creation_input_tokens || 0
+        );
+        if (input > 0 || output > 0 || cacheRead > 0) {
+          usage = {
+            input_tokens: Math.max(0, Math.round(input)),
+            output_tokens: Math.max(0, Math.round(output)),
+            ...(cacheRead > 0 ? { cache_read_tokens: Math.max(0, Math.round(cacheRead)) } : {}),
+            ...(cacheWrite > 0 ? { cache_write_tokens: Math.max(0, Math.round(cacheWrite)) } : {}),
+            total_tokens: Math.max(0, Math.round(input)) + Math.max(0, Math.round(output)),
+            estimated: false
+          };
         }
       }
     }
@@ -502,7 +515,7 @@ function buildSafeSpawnSpec(rawCommand, { promptFile, promptText, overrideModel,
   }
 
   const effectiveModel = String(overrideModel || detectedModel || baseBin);
-  return { bin, args, useStdin, isAgy, isCursorStream, model: effectiveModel };
+  return { bin, args, useStdin, isAgy, isCursorStream, baseBin, model: effectiveModel };
 }
 
 function buildRuntimeEnv(cfg, { demandId, promptFile, logFile, overrideModel, runId, agent } = {}) {
@@ -679,7 +692,15 @@ function executeAgentCliOnce(cfg, {
       }
     };
 
-    if (child.stdout) child.stdout.on('data', handleStreamData);
+    // DeepSeek Harness headless 把最终回答写 stdout、把推理/诊断写 stderr；
+    // 仅用 stdout 作为 Agent 输出，避免 stderr 推理日志混入 Markdown 导致内容膨胀。
+    const stdoutChunks = [];
+    if (child.stdout) {
+      child.stdout.on('data', (chunk) => {
+        if (spec.baseBin === 'dsh') stdoutChunks.push(Buffer.from(chunk));
+        handleStreamData(chunk);
+      });
+    }
     if (child.stderr) child.stderr.on('data', handleStreamData);
 
     const logFlushTimer =
@@ -774,9 +795,17 @@ function executeAgentCliOnce(cfg, {
           : spec.isCursorStream
             ? parseCursorStreamOutput(rawOutput)
             : { matched: false };
-        const output = structuredParsed.matched && structuredParsed.responseText ? structuredParsed.responseText : rawOutput;
+        const dshStdout = spec.baseBin === 'dsh' ? Buffer.concat(stdoutChunks).toString('utf8').trim() : '';
+        const output =
+          structuredParsed.matched && structuredParsed.responseText
+            ? structuredParsed.responseText
+            : dshStdout || rawOutput;
         const durationMs = Date.now() - startedAt;
-        const usage = (structuredParsed.matched && structuredParsed.usage) || extractTokenUsage(rawOutput, content);
+        const rawUsage = (structuredParsed.matched && structuredParsed.usage) || extractTokenUsage(rawOutput, content);
+        const usage = normalizeUsageTelemetry(rawUsage, {
+          rawOutputChars: rawOutput.length,
+          responseChars: output.length
+        });
         const agentMeta = describeAgentWithUsage(command, rawOutput);
         try {
           if (cfg && cfg.name) {
@@ -824,13 +853,46 @@ function executeAgentCliOnce(cfg, {
   });
 }
 
-/** 截取末尾 30 行且不超过 2KB 的脱敏错误摘要 */
+const DIFF_LINE_RE = /^(?:diff --git |index [0-9a-f]+\.\.|@@\s[-+\d,\s]+@@|--- |\+\+\+ |[+-](?![+-]))/;
+const ERROR_SIGNAL_RE =
+  /(ACCOUNT_QUOTA|Insufficient Balance|quota_exceeded|credit balance is too low|out of credits|insufficient_quota|Error:|TypeError:|SyntaxError:|ReferenceError:|RangeError:|ERR!|FATAL|dsh:|Exception:|Traceback|HTTP\s+[45]\d\d|unauthorized|forbidden|timed?\s*out|ENOENT|ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed|status\s+[45]\d\d|\bfailed\b)/i;
+
+/** 截取脱敏错误摘要：过滤 diff 正文噪声并优先提取真实报错行，长度 <= maxBytes */
 function extractErrorSnippet(output, maxLines = 30, maxBytes = 2048) {
   const text = redactSecrets(String(output || '').trim());
   if (!text) return '';
-  const tail = text.split(/\r?\n/).slice(-maxLines).join('\n');
-  const buf = Buffer.from(tail, 'utf8');
-  if (buf.length <= maxBytes) return tail;
+  const allLines = text.split(/\r?\n/).map((l) => l.trimEnd());
+  const nonDiffLines = allLines.filter((l) => l.trim() && !DIFF_LINE_RE.test(l.trimStart()));
+  const baseLines = nonDiffLines.length > 0 ? nonDiffLines : allLines;
+
+  const errorLines = [];
+  const seen = new Set();
+  for (const line of baseLines) {
+    const key = line.trim();
+    if (!key || seen.has(key)) continue;
+    if (ERROR_SIGNAL_RE.test(key)) {
+      seen.add(key);
+      errorLines.push(line);
+    }
+  }
+
+  let selected;
+  if (errorLines.length > 0) {
+    const prioritized = errorLines.slice(-maxLines);
+    const remainingSlots = Math.max(0, maxLines - prioritized.length);
+    const contextTail =
+      remainingSlots > 0
+        ? baseLines
+            .filter((l) => !seen.has(l.trim()))
+            .slice(-Math.min(remainingSlots, 8))
+        : [];
+    selected = [...prioritized, ...contextTail].join('\n');
+  } else {
+    selected = baseLines.slice(-maxLines).join('\n');
+  }
+
+  const buf = Buffer.from(selected, 'utf8');
+  if (buf.length <= maxBytes) return selected;
   return buf.subarray(buf.length - maxBytes).toString('utf8');
 }
 
@@ -877,8 +939,16 @@ function classifyFailure({ timedOut = false, cancelled = false, leaseLost = fals
   ) {
     return 'AUTH_ERROR';
   }
+  // 账户余额耗尽 / 配额不足（如 DeepSeek dsh: ACCOUNT_QUOTA: Insufficient Balance）属于确定性账单/配额故障，禁止单需求重试打爆熔断器
   if (
-    /(429|rate limit|usage limit|weekly usage|quota|insufficient_quota|api error|overloaded|502|503|504|ECONNREFUSED|ETIMEDOUT|fetch failed)/i.test(
+    /(account_quota|insufficient\s+balance|credit balance is too low|out of credits|quota_exceeded|insufficient_quota)/i.test(
+      out
+    )
+  ) {
+    return 'QUOTA_EXCEEDED';
+  }
+  if (
+    /(429|rate limit|usage limit|weekly usage|quota|api error|overloaded|502|503|504|ECONNREFUSED|ETIMEDOUT|fetch failed)/i.test(
       out
     )
   ) {
@@ -920,17 +990,67 @@ function retryDelayMs(attempt, category) {
     const idx = Math.min(Math.max(Number(attempt) || 1, 1), RETRY_BACKOFF_MINUTES.length) - 1;
     return RETRY_BACKOFF_MINUTES[idx] * 60 * 1000;
   }
-  if (['AUTH_ERROR', 'BUDGET_EXCEEDED', 'CANCELLED', 'POLICY_VIOLATION', 'CLI_CONFIG_ERROR'].includes(String(category || ''))) {
+  if (['AUTH_ERROR', 'QUOTA_EXCEEDED', 'BUDGET_EXCEEDED', 'CANCELLED', 'POLICY_VIOLATION', 'CLI_CONFIG_ERROR'].includes(String(category || ''))) {
     return 0;
   }
   const idx = Math.min(Math.max(Number(attempt) || 1, 1), NON_RETRYABLE_COOLDOWN_MINUTES.length) - 1;
   return NON_RETRYABLE_COOLDOWN_MINUTES[idx] * 60 * 1000;
 }
 
+// 共享 Provider 余额/配额暂停表（防止 dsh 等账户余额耗尽时逐条把所有需求打进 handed_to_human）
+const PROVIDER_QUOTA_PAUSE_MS = 30 * 60 * 1000;
+const providerQuotaPauses = new Map();
+
+function commandProviderKey(command) {
+  const tokens = unwrapLegacyAgyTokens(splitCommandArgs(command));
+  if (!tokens.length) return 'unknown';
+  const baseBin = path.basename(tokens[0]).toLowerCase();
+  const patchIdx = tokens.findIndex((t) => t === '--patch');
+  if (patchIdx >= 0 && tokens[patchIdx + 1]) {
+    return `${baseBin}:${path.basename(tokens[patchIdx + 1]).toLowerCase()}`;
+  }
+  return baseBin;
+}
+
+function setQuotaPause(command, reason = '', durationMs = PROVIDER_QUOTA_PAUSE_MS) {
+  const key = commandProviderKey(command);
+  const now = Date.now();
+  const existing = providerQuotaPauses.get(key);
+  const isNewOrExpired = !existing || existing.until <= now;
+  const entry = {
+    key,
+    until: now + Math.max(Number(durationMs) || PROVIDER_QUOTA_PAUSE_MS, 60 * 1000),
+    reason: String(reason || 'ACCOUNT_QUOTA').slice(0, 240),
+    at: new Date(now).toISOString()
+  };
+  providerQuotaPauses.set(key, entry);
+  return { ...entry, shouldAlert: isNewOrExpired };
+}
+
+function getQuotaPause(command) {
+  const key = commandProviderKey(command);
+  const entry = providerQuotaPauses.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.until) {
+    providerQuotaPauses.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function clearQuotaPause(command) {
+  if (!command) {
+    providerQuotaPauses.clear();
+    return;
+  }
+  providerQuotaPauses.delete(commandProviderKey(command));
+}
+
 module.exports = {
   executeAgentCli,
   buildSafeSpawnSpec,
   parseAgyStructuredOutput,
+  parseCursorStreamOutput,
   formatLiveLogLine,
   splitCommandArgs,
   wrapUntrustedDemand,
@@ -944,6 +1064,11 @@ module.exports = {
   isRetryableFailure,
   maxRetriesFor,
   retryDelayMs,
+  commandProviderKey,
+  setQuotaPause,
+  getQuotaPause,
+  clearQuotaPause,
+  PROVIDER_QUOTA_PAUSE_MS,
   RETRY_BACKOFF_MINUTES,
   NON_RETRYABLE_COOLDOWN_MINUTES
 };

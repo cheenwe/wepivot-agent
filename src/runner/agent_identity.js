@@ -12,6 +12,7 @@ const AGENT_CATALOG = [
   { key: 'antigravity', label: 'Antigravity', patterns: [/^agy$/i, /^antigravity$/i, /\bagy\b/i, /antigravity/i] },
   { key: 'cursor', label: 'Cursor', patterns: [/^cursor-agent$/i, /^cursor$/i, /cursor-agent/i] },
   { key: 'trae', label: 'Trae', patterns: [/^trae/i, /trae[-_]?cli/i, /trae[-_]?agent/i] },
+  { key: 'deepseek', label: 'DeepSeek Harness', patterns: [/^dsh$/i, /deepseek[-_ ]?harness/i] },
   { key: 'workbuddy', label: 'WorkBuddy', patterns: [/^workbuddy/i, /work[-_]?buddy/i] },
   { key: 'qoder', label: 'Qoder', patterns: [/^qoder/i, /qoder[-_]?cn/i] },
   { key: 'claude', label: 'Claude Code', patterns: [/^claude$/i, /claude[-_]?code/i] },
@@ -110,6 +111,8 @@ function toNumber(raw) {
 
 // 额度耗尽的特征输出：不同 CLI 的措辞差异很大，统一收敛成一个标记
 const QUOTA_EXHAUSTED_PATTERNS = [
+  /account_quota/i,
+  /insufficient\s+balance/i,
   /weekly usage limit/i,
   /usage limit reached/i,
   /reached your (?:weekly |daily |monthly )?usage limit/i,

@@ -131,6 +131,10 @@ function createProfileWorker(cfg, gate) {
   const roleStageFailures = new Map();
   const roleSkipLogged = new Set();
   const ROLE_STAGE_COOLDOWN_MS = 60 * 1000;
+  const DISTILL_MAX_ATTEMPTS = 2;
+  const DISTILL_BACKOFF_MS = [10 * 60 * 1000, 30 * 60 * 1000];
+  const EMPTY_DIFF_COOLDOWN_MS = 15 * 60 * 1000;
+  const syncErrorState = { count: 0, lastLoggedAt: 0 };
   const budgetReportedToday = new Set();
 
   const roleApiFor = (role) => {
@@ -456,30 +460,63 @@ function createProfileWorker(cfg, gate) {
               }
               roleStageCooldown.set(key, Date.now() + 30 * 60 * 1000);
               log(`#${demandId} [${role}/${stage}] 已同步本地状态为 handed_to_human，暂停自动认领`);
+            } else if (out.reason === 'quota_paused') {
+              roleStageCooldown.set(key, Date.now() + 10 * 60 * 1000);
             } else {
               roleStageCooldown.set(key, Date.now() + ROLE_STAGE_COOLDOWN_MS);
             }
           } else if (out) {
-            const isConfigOrAuthErr = ['CLI_CONFIG_ERROR', 'AUTH_ERROR'].includes(String(out.failure_category || ''));
+            const failCat = String(out.failure_category || '');
+            const isConfigOrAuthErr = ['CLI_CONFIG_ERROR', 'AUTH_ERROR', 'QUOTA_EXCEEDED'].includes(failCat);
+            const isEmptyDiff = failCat === 'EMPTY_CODE_DIFF';
             const failures = (roleStageFailures.get(key) || 0) + 1;
             roleStageFailures.set(key, failures);
-            // 连续失败做指数退避（1/2/4/8/16 分钟，封顶 30 分钟），避免短时间内刷出多次失败触发平台熔断
+
+            // distill（交付后知识蒸馏）为非阻塞辅助任务：最多重试 2 次，耗尽后静默归档不刷告警
+            if (stage === 'distill') {
+              if (failures >= DISTILL_MAX_ATTEMPTS) {
+                const entry = state.queue && state.queue[String(demandId)];
+                if (entry) {
+                  entry.distill_skipped = true;
+                  entry.pipeline_stage = 'done';
+                  saveState(cfg.name, state);
+                }
+                roleStageFailures.delete(key);
+                roleStageCooldown.set(key, Date.now() + 24 * 60 * 60 * 1000);
+                log(`#${demandId} [${role}/distill] 已连续失败 ${failures} 次（${failCat || out.error || 'unknown'}），已静默归档不再重试`);
+              } else {
+                const dBackoff = DISTILL_BACKOFF_MS[Math.min(failures - 1, DISTILL_BACKOFF_MS.length - 1)];
+                roleStageCooldown.set(key, Date.now() + dBackoff);
+                log(`#${demandId} [${role}/distill] 失败（${failCat || 'unknown'}，第 ${failures}/${DISTILL_MAX_ATTEMPTS} 次），${Math.round(dBackoff / 60000)} 分钟后重试`);
+              }
+              return;
+            }
+
+            // 连续失败做指数退避：空 diff 至少 15 分钟，配置/鉴权/余额不足 30 分钟，常规 1/2/4/8/16 分钟（封顶 30 分钟）
             const backoffMs = isConfigOrAuthErr
               ? 30 * 60 * 1000
-              : Math.min(30 * 60 * 1000, ROLE_STAGE_COOLDOWN_MS * Math.pow(2, failures - 1));
+              : isEmptyDiff
+                ? Math.min(60 * 60 * 1000, EMPTY_DIFF_COOLDOWN_MS * Math.pow(2, failures - 1))
+                : Math.min(30 * 60 * 1000, ROLE_STAGE_COOLDOWN_MS * Math.pow(2, failures - 1));
             roleStageCooldown.set(key, Date.now() + backoffMs);
             log(
-              `#${demandId} [${role}/${stage}] 执行失败（${out.failure_category || out.error || 'unknown'}，连续第 ${failures} 次），${
-                isConfigOrAuthErr ? '已冷却 30 分钟等待修复配置' : `冷却 ${Math.round(backoffMs / 60000)} 分钟后重试`
+              `#${demandId} [${role}/${stage}] 执行失败（${failCat || out.error || 'unknown'}，连续第 ${failures} 次），${
+                failCat === 'QUOTA_EXCEEDED'
+                  ? '已暂停该 Provider 30 分钟'
+                  : isConfigOrAuthErr
+                    ? '已冷却 30 分钟等待修复配置'
+                    : `冷却 ${Math.round(backoffMs / 60000)} 分钟后重试`
               }`
             );
-            sendAlert(cfg, {
-              level: isConfigOrAuthErr ? 'error' : 'warning',
-              title: `#${demandId} [${role}] ${stage} 阶段执行失败`,
-              message: String(out.error || out.failure_category || '').slice(0, 180),
-              demand_id: Number(demandId),
-              key: `role_stage_fail:${demandId}:${role}:${stage}`
-            });
+            if (failCat !== 'QUOTA_EXCEEDED') {
+              sendAlert(cfg, {
+                level: isConfigOrAuthErr ? 'error' : 'warning',
+                title: `#${demandId} [${role}] ${stage} 阶段执行失败`,
+                message: String(out.error || failCat || '').slice(0, 180),
+                demand_id: Number(demandId),
+                key: `role_stage_fail:${demandId}:${role}:${stage}`
+              });
+            }
           }
         } catch (err) {
           const failures = (roleStageFailures.get(key) || 0) + 1;
@@ -502,13 +539,24 @@ function createProfileWorker(cfg, gate) {
     let closedMarked = false;
     for (const [id, entry] of Object.entries(state.queue || {})) {
       if (!entry) continue;
-      // 工作流已完成 / 已关闭：本地 AI 阶段直接归为「已实施」，不再自动分析或实施
+      // 工作流已完成 / 已关闭：本地 AI 阶段直接归为「已实施」，不再自动分析或实施；
+      // 但平台因新需求/退回重新打开（ai_stage 回到待分析/退回/待批准/已批准等）时不能误判为已完成
       const closeStatus = String(entry.status || '').toLowerCase();
       const closeLabel = String(entry.status_label || '').trim();
+      const pStage = String(entry.pipeline_stage || '');
+      const aiStageForClosed = String(entry.ai_stage || '').toLowerCase();
+      const activeAiRework = [
+        'pending_analysis',
+        'rejected',
+        'analyzing',
+        'awaiting_approval',
+        'approved',
+        'implementing'
+      ].includes(aiStageForClosed);
       const closed =
         ['done', 'closed', 'completed', 'cancelled', 'canceled'].includes(closeStatus) ||
         ['已完成', '已关闭', '已取消'].includes(closeLabel) ||
-        String(entry.pipeline_stage || '').toLowerCase() === 'done';
+        (!activeAiRework && pStage.toLowerCase() === 'done');
       if (closed) {
         if (entry.ai_stage !== 'completed') {
           entry.ai_stage = 'completed';
@@ -519,7 +567,6 @@ function createProfileWorker(cfg, gate) {
         }
         continue;
       }
-      const pStage = String(entry.pipeline_stage || '');
       if (pStage === 'handed_to_human') {
         continue;
       }
@@ -545,7 +592,9 @@ function createProfileWorker(cfg, gate) {
         continue;
       }
       if (pStage === 'distill') {
-        scheduleRoleStage(id, { stage: 'distill', role: 'analyst' });
+        if (!entry.distill_skipped) {
+          scheduleRoleStage(id, { stage: 'distill', role: 'analyst' });
+        }
         continue;
       }
 
@@ -666,6 +715,8 @@ function createProfileWorker(cfg, gate) {
         return;
       }
       if (evName === 'demand.ready_for_distill') {
+        const entry = state.queue && state.queue[String(demandId)];
+        if (entry && entry.distill_skipped) return;
         const launched = scheduleRoleStage(demandId, { stage: 'distill', role: 'analyst', force: true });
         if (!launched) {
           sendAlert(cfg, {
@@ -870,6 +921,23 @@ function createProfileWorker(cfg, gate) {
     log,
     refreshRulesIfNeeded,
     recoverStale: () => recoverStaleRuns(api, cfg, state, log),
+    logSyncError: (err) => {
+      syncErrorState.count += 1;
+      const now = Date.now();
+      const isTransient = /fetch failed|ECONNRESET|ETIMEDOUT|terminated/i.test(String((err && err.message) || ''));
+      if (!isTransient || syncErrorState.count === 1 || now - syncErrorState.lastLoggedAt >= 30 * 60 * 1000) {
+        syncErrorState.lastLoggedAt = now;
+        const suffix = syncErrorState.count > 1 ? `（累计 ${syncErrorState.count} 次）` : '';
+        log(`[sync] 定时对账失败：${err.message}${suffix}`);
+      }
+    },
+    clearSyncError: () => {
+      if (syncErrorState.count > 1) {
+        log(`[sync] 对账连接已恢复（此前累计异常 ${syncErrorState.count} 次）`);
+      }
+      syncErrorState.count = 0;
+      syncErrorState.lastLoggedAt = 0;
+    },
     runSync,
     runDueRetries,
     handleTaskDispatch,
@@ -992,8 +1060,9 @@ async function runDaemons(configs) {
         try {
           await w.refreshRulesIfNeeded();
           await w.runSync();
+          w.clearSyncError();
         } catch (err) {
-          w.log(`[sync] 定时对账失败：${err.message}`);
+          w.logSyncError(err);
         }
       }
     }, primary.cfg.sync_interval_ms || 5 * 60 * 1000);

@@ -5,8 +5,10 @@ const path = require('path');
 const { execFile } = require('child_process');
 const { ensureDir } = require('./config');
 
-// 同类提醒的去重时间，避免刷屏
+// 同类提醒的去重时间与被抑制次数统计，避免刷屏
 const DEDUPE = new Map();
+const SUPPRESSED = new Map();
+const DEFAULT_MIN_INTERVAL_MINUTES = 360;
 
 function alertsFile(profile) {
   const homeDir = process.env.WEPIVOT_HOME || path.join(os.homedir(), '.wepivot');
@@ -63,28 +65,48 @@ function desktopNotify(title, message, url) {
 
 /**
  * 发一条提醒。level: info | warning | error
- * key + notify.min_interval_minutes 控制同类提醒频率
+ * key + notify.min_interval_minutes（默认 360 分钟 / 6 小时）控制同类提醒频率，并持久化跨进程去重
  */
 function sendAlert(cfg, alert) {
+  const profile = cfg && cfg.name ? cfg.name : 'default';
   const level = alert.level || 'info';
   const title = alert.title || 'WePivot';
   const message = alert.message || '';
   const key = alert.key || `${level}:${title}:${alert.demand_id || ''}`;
   const notify = (cfg && cfg.notify) || {};
-  const minMs = Math.max(Number(notify.min_interval_minutes ?? 10), 0) * 60 * 1000;
-  const last = DEDUPE.get(key) || 0;
-  if (minMs && Date.now() - last < minMs) return null;
-  DEDUPE.set(key, Date.now());
+  const minMinutes = Math.max(
+    Number(
+      alert.cooldown_minutes !== undefined
+        ? alert.cooldown_minutes
+        : notify.min_interval_minutes !== undefined
+          ? notify.min_interval_minutes
+          : DEFAULT_MIN_INTERVAL_MINUTES
+    ),
+    0
+  );
+  const minMs = minMinutes * 60 * 1000;
+  const now = Date.now();
+  const dedupeKey = `${profile}::${key}`;
+  const last = DEDUPE.get(dedupeKey) || 0;
+  const suppressedInMem = (minMs && now - last < minMs) || (minMs && Boolean(recentAlert(profile, key, minMinutes)));
+  if (suppressedInMem) {
+    SUPPRESSED.set(dedupeKey, (SUPPRESSED.get(dedupeKey) || 0) + 1);
+    return null;
+  }
+  const suppressedCount = SUPPRESSED.get(dedupeKey) || 0;
+  SUPPRESSED.delete(dedupeKey);
+  DEDUPE.set(dedupeKey, now);
 
   const record = {
-    at: new Date().toISOString(),
-    profile: cfg && cfg.name ? cfg.name : 'default',
+    at: new Date(now).toISOString(),
+    profile,
     level,
     title,
     message,
     demand_id: alert.demand_id || null,
     url: platformDemandUrl(cfg, alert.demand_id),
-    key
+    key,
+    ...(suppressedCount > 0 ? { suppressed_count: suppressedCount } : {})
   };
 
   try {
@@ -131,4 +153,4 @@ function recentAlert(profile, key, minutes = 360) {
   return rows.find((item) => item.key === key && Date.parse(item.at) >= since) || null;
 }
 
-module.exports = { sendAlert, readAlerts, recentAlert, alertsFile };
+module.exports = { sendAlert, readAlerts, recentAlert, alertsFile, DEFAULT_MIN_INTERVAL_MINUTES };

@@ -7,7 +7,15 @@
 const fs = require('fs');
 const { WepivotApi } = require('../api');
 const { resolveRoleConfig } = require('../config/loader');
-const { executeAgentCli, runtimePromptPath, wrapUntrustedDemand, extractErrorSnippet, classifyFailure } = require('./executor');
+const {
+  executeAgentCli,
+  runtimePromptPath,
+  wrapUntrustedDemand,
+  extractErrorSnippet,
+  classifyFailure,
+  getQuotaPause,
+  setQuotaPause
+} = require('./executor');
 const { createWorktreeSandbox } = require('./worktree');
 const { describeAgent, toReportFields } = require('./agent_identity');
 const { getNodeId, generateRunId } = require('../daemon/scheduler');
@@ -288,6 +296,11 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
   if (!roleCfg || !roleCfg.enabled || !roleCfg.command) {
     return { skipped: true, reason: `role_not_enabled:${role}` };
   }
+  const quotaPause = getQuotaPause(roleCfg.command);
+  if (quotaPause) {
+    log(`#${demandId} [${role}/${stage}] Provider（${quotaPause.key}）余额/配额不足暂停中，跳过认领`);
+    return { skipped: true, reason: 'quota_paused', failure_category: 'QUOTA_EXCEEDED' };
+  }
 
   const roleApi = new WepivotApi({ ...cfg, token: roleCfg.token || cfg.token });
   const runId = generateRunId();
@@ -521,7 +534,18 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
 
     if (lastFailureCategory) {
       const lastAgentMeta = (execRes && execRes.agent) || agentMeta;
-      if (lastFailureCategory === 'CLI_CONFIG_ERROR' || lastFailureCategory === 'AUTH_ERROR') {
+      if (lastFailureCategory === 'QUOTA_EXCEEDED') {
+        const pause = setQuotaPause(roleCfg.command, lastErrorSnippet);
+        if (pause.shouldAlert) {
+          sendAlert(cfg, {
+            level: 'error',
+            title: `[${role}] 模型账户余额/额度不足（已暂停 ${pause.key} 30 分钟）`,
+            message: `#${demandId} [${role}/${stage}] ${lastErrorSnippet || 'ACCOUNT_QUOTA'}`.slice(0, 220),
+            demand_id: Number(demandId),
+            key: `quota_exceeded:${pause.key}`
+          });
+        }
+      } else if (lastFailureCategory === 'CLI_CONFIG_ERROR' || lastFailureCategory === 'AUTH_ERROR') {
         sendAlert(cfg, {
           level: 'error',
           title: `[${role}] ${lastFailureCategory === 'AUTH_ERROR' ? '鉴权失败' : '本地 CLI 配置错误'}`,
@@ -627,18 +651,6 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
     }).catch((err) => {
       log(`#${demandId} [${role}/${stage}] 上报 AgentRun(succeeded) 失败：${err.message}`);
     });
-
-    // 流水线真正完成（done）后补打「已实施」标签
-    const finalPipelineStage = String(
-      (submitResult && submitResult.demand && submitResult.demand.pipeline_stage) || ''
-    ).toLowerCase();
-    if (finalPipelineStage === 'done' || stage === 'distill') {
-      try {
-        await roleApi.addDemandTags(demandId, ['已实施']);
-      } catch (tagErr) {
-        log(`#${demandId} [${role}/${stage}] 追加「已实施」标签失败：${tagErr.message}`);
-      }
-    }
 
     log(`#${demandId} [${role}/${stage}] 执行完成（${Math.round(totalDurationMs / 1000)}s，尝试 ${usedAttempts} 次）`);
     return { ok: true, runId, result: submitResult };

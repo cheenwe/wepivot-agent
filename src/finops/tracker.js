@@ -129,6 +129,39 @@ function extractTokenUsage(output, promptText = '') {
   };
 }
 
+/**
+ * 遥测合理性归一化：
+ * - 正常值原样保留（不影响大型合法编码任务）
+ * - 仅当 output_tokens 远超物理流日志字符数时（典型为 cursor-agent 误把缓存读取/累计值记入 outputTokens），
+ *   保留 raw_output_tokens 并标记 telemetry_anomaly: true，按实际输出字符估算以避免误触发 2M 预算熔断
+ */
+function normalizeUsageTelemetry(usage, { rawOutputChars = 0, responseChars = 0 } = {}) {
+  if (!usage || typeof usage !== 'object') return usage;
+  const outTok = Math.max(0, Math.round(Number(usage.output_tokens) || 0));
+  const inTok = Math.max(0, Math.round(Number(usage.input_tokens) || 0));
+  const physicalCeiling = Math.max(Math.round(Number(rawOutputChars) || 0) * 2, 500_000);
+
+  if (outTok > 500_000 && outTok > physicalCeiling) {
+    const estBase = Math.max(Number(responseChars) || 0, Math.round((Number(rawOutputChars) || 0) * 0.5), 1);
+    const sanitizedOut = Math.max(1, Math.ceil(estBase / CHARS_PER_TOKEN));
+    return {
+      ...usage,
+      input_tokens: inTok,
+      output_tokens: sanitizedOut,
+      total_tokens: inTok + sanitizedOut,
+      raw_output_tokens: outTok,
+      telemetry_anomaly: true,
+      estimated: true
+    };
+  }
+  return {
+    ...usage,
+    input_tokens: inTok,
+    output_tokens: outTok,
+    total_tokens: inTok + outTok
+  };
+}
+
 function estimateCostUsd(model, inputTokens, outputTokens) {
   const m = String(model || '');
   const pricing = MODEL_PRICING_PER_M.find((p) => p.match.test(m)) || DEFAULT_PRICING_PER_M;
@@ -466,6 +499,7 @@ module.exports = {
   todayKey,
   usageFilePath,
   extractTokenUsage,
+  normalizeUsageTelemetry,
   estimateCostUsd,
   recordUsage,
   getTodayUsage,

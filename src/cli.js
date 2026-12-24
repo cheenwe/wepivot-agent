@@ -751,6 +751,15 @@ function cmdStatus(flags) {
       const state = loadState(item.name);
       const pid = readPid(item.name);
       const finops = buildFinopsSnapshot(item.name);
+      let mergedVerify = [];
+      let verifySource = 'none';
+      try {
+        const mergedCfg = loadConfig({ profile: item.name });
+        mergedVerify = (mergedCfg.auto_implementation && mergedCfg.auto_implementation.verify_commands) || [];
+        verifySource = mergedCfg.verify_commands_source || (mergedVerify.length ? 'profile' : 'none');
+      } catch (_err) {
+        /* ignore */
+      }
       return {
         profile: item.name,
         label: item.label,
@@ -767,6 +776,8 @@ function cmdStatus(flags) {
         queue_total: Object.keys(state.queue || {}).length,
         stats: state.stats,
         finops,
+        verify_commands_count: mergedVerify.length,
+        verify_commands_source: verifySource,
         auto_analysis: (raw.profiles[item.name] || {}).auto_analysis || {},
         inbox_dir: item.inbox_dir
       };
@@ -775,16 +786,19 @@ function cmdStatus(flags) {
       console.log(JSON.stringify(flags.all ? payload : payload.find((p) => p.profile === loadCfg(flags).name), null, 2));
     } else {
       console.log(
-        `${'状态'.padEnd(3)} ${'连接'.padEnd(14)} ${'游标'.padEnd(6)} ${'待处理'.padEnd(6)} ${'今日 Token'.padEnd(11)} ${'今日耗时'.padEnd(9)} ${'预算状态'.padEnd(16)} 心跳`
+        `${'状态'.padEnd(3)} ${'连接'.padEnd(14)} ${'游标'.padEnd(6)} ${'待处理'.padEnd(6)} ${'今日 Token'.padEnd(11)} ${'今日耗时'.padEnd(9)} ${'验证门禁'.padEnd(18)} ${'预算状态'.padEnd(16)} 心跳`
       );
       for (const item of payload) {
         const f = item.finops || {};
+        const verifyLabel = item.verify_commands_count
+          ? `${item.verify_commands_count} (${item.verify_commands_source})`
+          : '0';
         console.log(
           `${item.daemon_running ? '●' : '○'}   ${item.profile.padEnd(14)} ${String(item.cursor).padEnd(6)} ${String(
             item.queue_pending
           ).padEnd(6)} ${formatTokens(f.total_tokens || 0).padEnd(11)} ${formatDurationMs(
             f.duration_ms || 0
-          ).padEnd(9)} ${String(f.budget_status || '未限额').padEnd(16)} ${item.heartbeat_at || '-'}`
+          ).padEnd(9)} ${verifyLabel.padEnd(18)} ${String(f.budget_status || '未限额').padEnd(16)} ${item.heartbeat_at || '-'}`
         );
       }
     }
@@ -851,6 +865,11 @@ function cmdStatus(flags) {
         ? `（${cfg.auto_implementation.workspace}）`
         : ''
     }`
+  );
+  const effVerify = (cfg.auto_implementation && cfg.auto_implementation.verify_commands) || [];
+  const effVerifySource = cfg.verify_commands_source || (effVerify.length ? 'profile' : 'none');
+  console.log(
+    `  验证门禁：${effVerify.length} 条${effVerify.length ? `（来源 ${effVerifySource}）` : '（未配置）'}`
   );
   const rolesSummary = formatRolesSummary(cfg);
   if (rolesSummary) console.log(`  多角色协同：${rolesSummary}`);

@@ -166,11 +166,48 @@ function stripTestFileSections(diffText) {
   for (const line of String(diffText || '').split('\n')) {
     if (line.startsWith('+++ b/')) {
       const rel = line.slice(6);
-      keep = !(/(^|\/)(test|spec|tests|__tests__)\//i.test(rel) || /\.(test|spec)\.[a-z]+$/i.test(rel));
+      keep = !(/(^|\/)(test|spec|tests|__tests__|fixtures|mocks)\//i.test(rel) || /\.(test|spec|mock|fixture)\.[a-z]+$/i.test(rel));
     }
     if (keep) out.push(line);
   }
   return out.join('\n');
+}
+
+const KV_SECRET_VALUE_RE =
+  /\b(?:api[_-]?key|api[_-]?token|secret[_-]?key|access[_-]?token|password|passwd|mysql_password|jwt_secret)\s*[:=]\s*['"]?([^\s'",;}{]{8,})['"]?/gi;
+
+const PLACEHOLDER_SECRET_RE =
+  /^(?:your[-_]|example|changeme|placeholder|dummy|mock|fake|test[-_]|sample|redacted|none|null|undefined|todo|xxx+|\*+|•+|process\.env\.|import\.meta\.env\.|env\[|\$\{|\{\{|<.*>|demo[-_]|password1!?$)/i;
+
+function isPlaceholderSecretValue(rawVal) {
+  const val = String(rawVal || '').trim().replace(/^['"]|['"]$/g, '');
+  if (!val) return true;
+  if (PLACEHOLDER_SECRET_RE.test(val)) return true;
+  if (/^(.)\1{5,}$/.test(val)) return true;
+  if (/^[\w.]+\.(?:env|config|params|body|query|headers)\./i.test(val)) return true;
+  return false;
+}
+
+/** 扫描新增行是否命中真实密钥：kv_secret 自动忽略占位符/环境变量引用，其余高危特征严格阻断 */
+function scanAddedSecrets(addedOnly) {
+  const rawHits = detectSecrets(addedOnly);
+  if (!rawHits.includes('kv_secret')) return rawHits;
+
+  const lines = String(addedOnly || '').split(/\r?\n/);
+  let hasRealKvSecret = false;
+  for (const line of lines) {
+    KV_SECRET_VALUE_RE.lastIndex = 0;
+    let m;
+    while ((m = KV_SECRET_VALUE_RE.exec(line)) !== null) {
+      if (!isPlaceholderSecretValue(m[1])) {
+        hasRealKvSecret = true;
+        break;
+      }
+    }
+    KV_SECRET_VALUE_RE.lastIndex = 0;
+    if (hasRealKvSecret) break;
+  }
+  return hasRealKvSecret ? rawHits : rawHits.filter((h) => h !== 'kv_secret');
 }
 
 /**
@@ -225,7 +262,7 @@ function evaluatePolicyGate({ entries = [], workspace = '', cfg = {}, demand = n
       .split(/\r?\n/)
       .filter((line) => line.startsWith('+') && !line.startsWith('+++'))
       .join('\n');
-    const secretHits = detectSecrets(addedOnly);
+    const secretHits = scanAddedSecrets(addedOnly);
     if (secretHits.length) {
       violations.push(`检测到疑似明文密钥或敏感凭证（${secretHits.join(', ')}），禁止自动提交`);
     }
@@ -247,5 +284,7 @@ module.exports = {
   DEFAULT_POLICY,
   matchesAnyGlob,
   resolvePolicy,
+  isPlaceholderSecretValue,
+  scanAddedSecrets,
   evaluatePolicyGate
 };

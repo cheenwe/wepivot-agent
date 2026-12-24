@@ -37,7 +37,15 @@ class SseClient {
     this.stopped = false;
     this.controller = null;
     this.backoffMs = 1000;
-    this.maxBackoffMs = 30000;
+    this.maxBackoffMs = 60000;
+    this.disconnectCount = 0;
+    this.lastDisconnectLogAt = 0;
+    this.logThrottleMs = 5 * 60 * 1000;
+  }
+
+  nextJitteredDelay(baseMs = this.backoffMs) {
+    const jitter = 0.75 + Math.random() * 0.5;
+    return Math.max(500, Math.min(this.maxBackoffMs, Math.round(baseMs * jitter)));
   }
 
   buildUrl() {
@@ -107,22 +115,34 @@ class SseClient {
           continue;
         }
 
-        // 成功建立 SSE 流，重置退避
+        // 成功建立 SSE 流，重置退避与断连聚合计数
+        if (this.disconnectCount > 1) {
+          this.log(`[sse] 连接已恢复（此前累计断开 ${this.disconnectCount} 次）`);
+        }
         consecutiveFailures = 0;
         this.backoffMs = 1000;
+        this.disconnectCount = 0;
+        this.lastDisconnectLogAt = 0;
         this.onConnected({ url, projects: this.projectUuids, nodeId: this.nodeId });
 
         await this._consumeStream(res.body);
       } catch (err) {
         if (this.stopped || err.name === 'AbortError') break;
         consecutiveFailures += 1;
-        this.log(`[sse] 连接断开：${err.message}，${Math.round(this.backoffMs / 1000)}s 后重连`);
+        this.disconnectCount += 1;
+        const now = Date.now();
+        const isTransient = /fetch failed|terminated|ECONNRESET|ETIMEDOUT|socket hang up/i.test(String(err.message || ''));
+        if (!isTransient || this.disconnectCount === 1 || now - this.lastDisconnectLogAt >= this.logThrottleMs) {
+          this.lastDisconnectLogAt = now;
+          const summary = this.disconnectCount > 1 ? `（累计断开 ${this.disconnectCount} 次）` : '';
+          this.log(`[sse] 连接断开：${err.message}${summary}，${Math.round(this.backoffMs / 1000)}s 后重连`);
+        }
       } finally {
         this.controller = null;
       }
 
       if (this.stopped) break;
-      await sleep(this.backoffMs);
+      await sleep(this.nextJitteredDelay(this.backoffMs));
       this.backoffMs = Math.min(this.backoffMs * 2, this.maxBackoffMs);
     }
 

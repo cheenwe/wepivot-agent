@@ -19,7 +19,9 @@ const {
   classifyFailure,
   isRetryableFailure,
   maxRetriesFor,
-  retryDelayMs
+  retryDelayMs,
+  getQuotaPause,
+  setQuotaPause
 } = require('./runner/executor');
 const { findSuggestedContext, formatSuggestedContext } = require('./runner/context_finder');
 const { describeAgent, detectAgent, mergeAgentMeta, toReportFields } = require('./runner/agent_identity');
@@ -207,6 +209,7 @@ function buildPrompt(cfg, demand, cardFile, assets = [], suggestedContext = null
 - **一次做透需求核查要求**：
   1. 在报告开头或改造点中输出「需求逐条对照」，逐句拆解用户原话与截图中的全部显性/隐性诉求（例如外发/厂内方式、状态变更入口、原因填写等），不得遗漏任何子项。
   2. 涉及业务状态或字段改造时，必须一并排查**列表页、详情弹窗、新建/编辑表单、看板/排单、后端控制器/强参数/模型校验/联动同步逻辑**全链路，并在方案中写明中文枚举显示、名称防遮挡以及现有人工字段防覆盖保护。
+  3. **规模拆分护栏**：若拟改造文件数超过 **20 个** 或横跨 **3 个以上业务模块**，必须在报告中明确给出按依赖顺序拆分的小子任务建议，并在末尾 JSON 中设置 \`"needs_split": true\`，避免超大需求一次性实施导致漏改或 QA 打回。
 - 若存在「前序已实施修改记录」或「待验证补充意见」，说明该任务之前已实施过一轮：你必须先核对前面已修改的文件和当前代码现状，结合新补充的问题/截图做**增量分析与完善方案**，明确指出前序已改内容与本轮新增/修正点。
 - ${safeBlock.guardNote}
 
@@ -335,8 +338,18 @@ async function analyzeDemand(
   if (!force && !auto.enabled) return { ok: false, reason: 'disabled' };
   if (!auto.command) return { ok: false, reason: 'no_command' };
 
-  // 认领前预算熔断检查（仅自动流触发时拦截；manual --force 显式放行）
+  // 认领前预算熔断与 Provider 余额/配额暂停检查（仅自动流触发时拦截；manual --force 显式放行）
   if (!force) {
+    const quotaPause = getQuotaPause(auto.command);
+    if (quotaPause) {
+      log(`[QUOTA_EXCEEDED] #${demand.id} Provider（${quotaPause.key}）余额/配额不足暂停中，跳过自动分析认领`);
+      return {
+        ok: false,
+        reason: 'quota_paused',
+        failure_category: 'QUOTA_EXCEEDED',
+        quota_pause: quotaPause
+      };
+    }
     const budget = checkBudget(cfg.name, cfg);
     if (!budget.allowed) {
       log(`[BUDGET_EXCEEDED] #${demand.id} ${budget.reason}`);
@@ -633,16 +646,19 @@ async function analyzeDemand(
               output: result.output,
               reason: `non_compliant_exit_${result.code}`
             });
+    const showContractPrefix = Boolean(parsed.errorSummary) && category === 'CONTRACT_INVALID';
     const snippet =
-      (parsed.errorSummary ? `契约校验失败：\n${parsed.errorSummary}\n\n` : '') +
+      (showContractPrefix ? `契约校验失败：\n${parsed.errorSummary}\n\n` : '') +
       (extractErrorSnippet(result.output, 30, 1600) ||
         `exit=${result.code}, hasJson=${parsed.hasJson}, len=${parsed.markdown.length}`);
     const shortReleaseReason = redactSecrets(
       result.leaseLost
         ? `续租失败已中止（${result.leaseLostReason || 'lease_lost'}）`
-        : `自动分析未通过（${category}，exit=${result.code}，JSON=${parsed.hasJson}，字数=${parsed.markdown.length}）：${
-            (parsed.errorSummary || snippet).split(/\r?\n/)[0].slice(0, 160)
-          }`
+        : showContractPrefix
+          ? `自动分析未通过（${category}，exit=${result.code}，JSON=${parsed.hasJson}，字数=${parsed.markdown.length}）：${
+              (parsed.errorSummary || snippet).split(/\r?\n/)[0].slice(0, 160)
+            }`
+          : `自动分析未通过（${category}，exit=${result.code}）：${snippet.split(/\r?\n/)[0].slice(0, 160)}`
     );
     if (!result.leaseLost) {
       try {
@@ -651,9 +667,21 @@ async function analyzeDemand(
         /* ignore */
       }
     }
-    // AUTH_ERROR / BUDGET_EXCEEDED / CLI_CONFIG_ERROR 立即熔断并告警；瞬态失败走 retry_count，非瞬态失败也强制冷却退避防止 1 分钟后立刻空转
+    // QUOTA_EXCEEDED 全局暂停该 Provider（避免逐条打爆单需求熔断器）；AUTH_ERROR / BUDGET_EXCEEDED / CLI_CONFIG_ERROR 立即熔断并告警
+    if (category === 'QUOTA_EXCEEDED') {
+      const pause = setQuotaPause(auto.command, snippet);
+      if (pause.shouldAlert) {
+        sendAlert(cfg, {
+          level: 'error',
+          title: `模型账户余额/额度不足（已暂停 ${pause.key} 30 分钟）`,
+          message: `#${demand.id} 触发 QUOTA_EXCEEDED：${snippet.split(/\r?\n/)[0].slice(0, 160)}。请充值或配置 fallback_models`,
+          demand_id: demand.id,
+          key: `quota_exceeded:${pause.key}`
+        });
+      }
+    }
     const retryable = isRetryableFailure(category);
-    const immediateGiveUp = ['AUTH_ERROR', 'BUDGET_EXCEEDED', 'LEASE_LOST', 'CLI_CONFIG_ERROR'].includes(category);
+    const immediateGiveUp = ['AUTH_ERROR', 'QUOTA_EXCEEDED', 'BUDGET_EXCEEDED', 'LEASE_LOST', 'CLI_CONFIG_ERROR'].includes(category);
     const effectiveMaxRetries = maxRetriesFor(category, maxRetries);
     const retryExhausted = retryable && retryCount >= effectiveMaxRetries;
     const gaveUp = immediateGiveUp || (retryable ? retryExhausted : attempts >= 2);
@@ -744,12 +772,22 @@ async function analyzeDemand(
     };
   }
 
+  const oversizedSplitHint =
+    parsed.proposed_changes.length > 20
+      ? `（⚠ 拟改造 ${parsed.proposed_changes.length} 个文件，建议拆分小子任务分批实施）`
+      : '';
+  if (oversizedSplitHint) {
+    log(`#${demand.id} 规模护栏提醒：拟改造 ${parsed.proposed_changes.length} 个文件（>20），已提示建议拆分子任务`);
+  }
+
   try {
     await api.submitAnalysis(demand.id, {
-      analysis_markdown: parsed.markdown,
+      analysis_markdown: oversizedSplitHint && !parsed.markdown.includes('建议拆分')
+        ? `> **⚠ 规模拆分建议**：本需求拟改造 **${parsed.proposed_changes.length}** 个文件（超过单批推荐上限 20 个），建议人工评审时拆分为多个独立子任务分批实施，以降低 QA 打回风险。\n\n${parsed.markdown}`
+        : parsed.markdown,
       estimated_hours: parsed.estimated_hours,
       proposed_changes: parsed.proposed_changes,
-      note: parsed.note || '自动分析完成，等待批准',
+      note: `${parsed.note || '自动分析完成，等待批准'}${oversizedSplitHint}`,
       create_document: true
     });
     if (parsed.estimated_hours) {

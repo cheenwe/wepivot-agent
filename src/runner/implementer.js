@@ -6,7 +6,14 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { loadCachedRules } = require('../rules');
-const { formatPriorChanges, formatRecentComments, formatCorrections } = require('../tasks');
+const {
+  formatPriorChanges,
+  formatRecentComments,
+  formatCorrections,
+  normalizeDemandTags,
+  implementationRoundOfTag,
+  nextImplementationRoundTag
+} = require('../tasks');
 const { runAgent, promptPath, downloadDemandAssets, renderAssets, fetchKnowledgeWorkingSet } = require('../auto');
 const { getNodeId, generateRunId } = require('../daemon/scheduler');
 const {
@@ -15,7 +22,9 @@ const {
   classifyFailure,
   isRetryableFailure,
   maxRetriesFor,
-  retryDelayMs
+  retryDelayMs,
+  getQuotaPause,
+  setQuotaPause
 } = require('./executor');
 const { describeAgent, detectAgent, mergeAgentMeta, toReportFields } = require('./agent_identity');
 const { createWorktreeSandbox, detectGitRepos } = require('./worktree');
@@ -401,6 +410,16 @@ async function implementDemand(
   if (!impl.command) return { ok: false, reason: 'no_command' };
 
   if (!force) {
+    const quotaPause = getQuotaPause(impl.command);
+    if (quotaPause) {
+      log(`[QUOTA_EXCEEDED] #${demand.id} Provider（${quotaPause.key}）余额/配额不足暂停中，跳过自动实施认领`);
+      return {
+        ok: false,
+        reason: 'quota_paused',
+        failure_category: 'QUOTA_EXCEEDED',
+        quota_pause: quotaPause
+      };
+    }
     const budget = checkBudget(cfg.name, cfg);
     if (!budget.allowed) {
       log(`[BUDGET_EXCEEDED] #${demand.id} ${budget.reason}`);
@@ -895,10 +914,22 @@ async function implementDemand(
         }
       }
 
+      if (category === 'QUOTA_EXCEEDED') {
+        const pause = setQuotaPause(impl.command, snippet);
+        if (pause.shouldAlert) {
+          sendAlert(cfg, {
+            level: 'error',
+            title: `模型账户余额/额度不足（已暂停 ${pause.key} 30 分钟）`,
+            message: `#${demand.id} 触发 QUOTA_EXCEEDED：${(snippet || problems.join('；')).split(/\r?\n/)[0].slice(0, 160)}。请充值或配置 fallback_models`,
+            demand_id: demand.id,
+            key: `quota_exceeded:${pause.key}`
+          });
+        }
+      }
       const maxAttempts = Math.max(Number(impl.max_attempts) || 2, 1);
-      // AUTH_ERROR / BUDGET_EXCEEDED / LEASE_LOST / CLI_CONFIG_ERROR 立即熔断；瞬态失败走 retry_count，非瞬态失败也强制冷却退避
+      // AUTH_ERROR / QUOTA_EXCEEDED / BUDGET_EXCEEDED / LEASE_LOST / CLI_CONFIG_ERROR 立即熔断；瞬态失败走 retry_count，非瞬态失败也强制冷却退避
       const retryable = isRetryableFailure(category);
-      const immediateGiveUp = ['AUTH_ERROR', 'BUDGET_EXCEEDED', 'LEASE_LOST', 'CLI_CONFIG_ERROR'].includes(category);
+      const immediateGiveUp = ['AUTH_ERROR', 'QUOTA_EXCEEDED', 'BUDGET_EXCEEDED', 'LEASE_LOST', 'CLI_CONFIG_ERROR'].includes(category);
       const effectiveMaxRetries = maxRetriesFor(category, maxRetries);
       const retryExhausted = retryable && retryCount >= effectiveMaxRetries;
       const needsIntervention = immediateGiveUp || (retryable
@@ -1323,22 +1354,18 @@ async function implementDemand(
       return { ok: false, reason: 'complete_failed', run_id: runId, error: err.message };
     }
 
-    // 仅在无后续 QA/Review/发版流水线时才自动打「已实施」标签，避免打回后死锁二轮修复
-    const nextPipelineStage = String(
-      (completeRes && completeRes.demand && completeRes.demand.pipeline_stage) || ''
-    ).toLowerCase();
-    const hasDownstreamPipeline = ['coding', 'qa_verify', 'review', 'merge_deploy', 'ci', 'distill'].includes(
-      nextPipelineStage
+    // 实施轮次标签（一轮实施 / 二轮实施…）由平台在 complete_implementation 中统一写入；
+    // 兼容尚未升级的平台：回传结果里没有轮次标签时由 Agent 兜底补一次
+    const completedDemand = completeRes && completeRes.demand;
+    const completedTags = normalizeDemandTags(completedDemand || {});
+    const hasNumberedRoundTag = completedTags.some(
+      (tag) => tag !== '已实施' && implementationRoundOfTag(tag) !== null
     );
-    const pipelineRoles = (cfg && cfg.pipeline_roles) || {};
-    const hasDownstreamRoles = ['qa', 'reviewer', 'releaser'].some(
-      (r) => pipelineRoles[r] && pipelineRoles[r].enabled
-    );
-    if (!hasDownstreamPipeline && !hasDownstreamRoles) {
+    if (completedDemand && !hasNumberedRoundTag) {
       try {
-        await api.addDemandTags(demand.id, ['已实施']);
+        await api.addDemandTags(demand.id, [nextImplementationRoundTag(demand)]);
       } catch (tagErr) {
-        log(`#${demand.id} 追加「已实施」标签失败：${tagErr.message}`);
+        log(`#${demand.id} 追加实施轮次标签失败：${tagErr.message}`);
       }
     }
 

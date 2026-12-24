@@ -151,7 +151,7 @@ function newProfile(name, seed = {}) {
     auto_analysis: deepMerge(AUTO_DEFAULTS, seed.auto_analysis || {}),
     auto_implementation: deepMerge(AUTO_IMPL_DEFAULTS, seed.auto_implementation || {}),
     pipeline_roles: deepMerge(DEFAULT_PIPELINE_ROLES, seed.pipeline_roles || {}),
-    notify: deepMerge({ desktop: true, min_interval_minutes: 10 }, seed.notify || {})
+    notify: deepMerge({ desktop: true, min_interval_minutes: 360 }, seed.notify || {})
   };
 }
 
@@ -407,6 +407,18 @@ function mergeRepoContract(cfg, contract) {
   if (contract.policy && typeof contract.policy === 'object') {
     out.policy = deepMerge(out.policy || {}, contract.policy);
   }
+  const finalLocalVerify = Array.isArray(cfg.auto_implementation && cfg.auto_implementation.verify_commands)
+    ? cfg.auto_implementation.verify_commands.filter(Boolean)
+    : [];
+  const finalRepoVerify =
+    contract.implementation && Array.isArray(contract.implementation.verify_commands)
+      ? contract.implementation.verify_commands.filter(Boolean)
+      : [];
+  out.verify_commands_source = finalLocalVerify.length
+    ? 'profile'
+    : finalRepoVerify.length
+      ? '.wepivot.json'
+      : 'none';
   out.repo_contract = contract._contract_path;
   return out;
 }
@@ -511,7 +523,7 @@ function loadConfig({ profile, workspace } = {}) {
       auto_analysis: AUTO_DEFAULTS,
       auto_implementation: AUTO_IMPL_DEFAULTS,
       pipeline_roles: DEFAULT_PIPELINE_ROLES,
-      notify: { desktop: true, min_interval_minutes: 10 }
+      notify: { desktop: true, min_interval_minutes: 360 }
     },
     found
   );
