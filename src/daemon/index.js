@@ -149,6 +149,32 @@ function createProfileWorker(cfg, gate) {
         !(cfg.remote_ai_policy && cfg.remote_ai_policy.deterministic_release === false)
     );
 
+  const summarizeEffectiveRoles = (targetCfg) => {
+    const out = {};
+    const roles = ['analyst', 'coder', 'qa', 'reviewer', 'releaser', 'approver'];
+    for (const r of roles) {
+      const rc = resolveRoleConfig(targetCfg, r) || {};
+      const meta = describeAgent(rc.command || '');
+      const agentKey = meta && meta.agent ? meta.agent : 'unknown';
+      const entry = {
+        cli: rc.cli || (agentKey !== 'unknown' ? agentKey : ''),
+        agent: agentKey,
+        model: rc.model || '',
+        enabled: rc.enabled !== false
+      };
+      if (r === 'releaser') {
+        entry.deterministic =
+          rc.deterministic !== false &&
+          !(targetCfg.remote_ai_policy && targetCfg.remote_ai_policy.deterministic_release === false);
+        entry.auto_confirm = Boolean(rc.auto_confirm);
+      } else if (r === 'approver') {
+        entry.dry_run = Boolean(rc.dry_run);
+      }
+      out[r] = entry;
+    }
+    return out;
+  };
+
   const syncRemoteConfig = async (reason = 'sync') => {
     try {
       const data = await api.getRuntimeConfig(cfg.project_uuid || '');
@@ -157,12 +183,45 @@ function createProfileWorker(cfg, gate) {
       const res = applyRemoteRuntimeConfig(cfg, data);
       if (res.changedRoles.length > 0) {
         clearQuotaPause();
+        roleStageCooldown.clear();
+        roleStageFailures.clear();
+        let clearedQueueRetries = 0;
+        for (const entry of Object.values(state.queue || {})) {
+          if (!entry) continue;
+          if (entry.auto && entry.auto.status !== 'gave_up' && entry.auto.next_retry_at) {
+            entry.auto.next_retry_at = null;
+            clearedQueueRetries += 1;
+          }
+          if (entry.impl && entry.impl.status !== 'gave_up' && entry.impl.next_retry_at) {
+            entry.impl.next_retry_at = null;
+            clearedQueueRetries += 1;
+          }
+        }
+        if (clearedQueueRetries > 0) saveState(cfg.name, state);
         log(
-          `[config] 已热更新岗位路由（来源=${reason}，版本=${res.version || '-'}，变更岗位=${res.changedRoles.join(',')}），已重置额度冷却`
+          `[config] 已热更新岗位路由（来源=${reason}，版本=${res.version || '-'}，变更岗位=${res.changedRoles.join(',')}），已重置额度冷却与任务退避${
+            clearedQueueRetries > 0 ? `（唤醒 ${clearedQueueRetries} 条等待重试任务）` : ''
+          }`
         );
+        setImmediate(() => {
+          try {
+            scheduleQueued();
+            runDueRetries();
+          } catch (_err) {
+            /* ignore */
+          }
+        });
       } else if (res.changed && reason !== 'sync') {
         log(`[config] 已同步远端运行策略（来源=${reason}，版本=${res.version || '-'}）`);
       }
+      void api
+        .ackRuntimeConfig({
+          node_id: getNodeId(),
+          project_uuid: cfg.project_uuid || '',
+          config_version: res.version || '',
+          effective_roles: summarizeEffectiveRoles(cfg)
+        })
+        .catch(() => {});
       return { ok: true, ...res };
     } catch (err) {
       // 兼容旧版服务端（尚未上线 /runtime_config）或临时网络波动
@@ -1184,6 +1243,9 @@ async function runDaemons(configs) {
             projects.join(',') || 'all'
           }）`
         );
+        for (const w of groupWorkers) {
+          void w.syncRemoteConfig('reconnect');
+        }
       },
       onKeepalive: () => {
         touchLocalHeartbeat(false);

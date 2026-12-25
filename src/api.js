@@ -82,6 +82,13 @@ class WepivotApi {
     });
   }
 
+  ackRuntimeConfig(payload = {}) {
+    return this.request('POST', '/runtime_config/ack', {
+      body: payload,
+      timeout: 10000
+    });
+  }
+
   // ---- 基础 ----
   ping() {
     return this.request('GET', '/ping');

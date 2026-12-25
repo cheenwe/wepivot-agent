@@ -129,6 +129,67 @@ async function main() {
     WepivotApi.prototype.reportRun = origReport;
   }
 
+  // 6. syncRemoteConfig clears retry cooldowns on role change and sends token-free ackRuntimeConfig
+  const os = require('os');
+  const fs = require('fs');
+  const path = require('path');
+  const { createProfileWorker } = require('../src/daemon');
+  const { FairConcurrencyGate } = require('../src/daemon/scheduler');
+  const { loadState, saveState } = require('../src/state');
+  const testProfile = `hot-ack-test-${Date.now()}`;
+  const origGetRc = WepivotApi.prototype.getRuntimeConfig;
+  const origAckRc = WepivotApi.prototype.ackRuntimeConfig;
+  const origHome = process.env.WEPIVOT_HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wepivot-hot-ack-'));
+  let ackPayload = null;
+  try {
+    process.env.WEPIVOT_HOME = tmpHome;
+    WepivotApi.prototype.getRuntimeConfig = async () => ({
+      version: 'v-hot-99',
+      effective_role_routing: {
+        analyst: { enabled: true, cli: 'agy', model: 'gemini-2.5-pro', fallback_clis: ['claude'] }
+      },
+      project_ai_policy: { deterministic_release: true }
+    });
+    WepivotApi.prototype.ackRuntimeConfig = async (payload) => {
+      ackPayload = payload;
+      return { ok: true, updated: true };
+    };
+    const workerCfg = JSON.parse(JSON.stringify(localCfg));
+    workerCfg.name = testProfile;
+    workerCfg.domain = 'http://127.0.0.1:1';
+    workerCfg.token = 'tok_hot_secret_never_ack';
+    workerCfg.project_uuid = 'proj_hot_1';
+    workerCfg.inbox_dir = path.join(tmpHome, 'inbox');
+    const gate = new FairConcurrencyGate({ globalMax: 1, perProfileMax: 1 });
+    const worker = createProfileWorker(workerCfg, gate);
+    worker.state.queue = {
+      '555': {
+        auto: { status: 'failed', next_retry_at: new Date(Date.now() + 30 * 60 * 1000).toISOString() },
+        impl: { status: 'failed', next_retry_at: new Date(Date.now() + 30 * 60 * 1000).toISOString() }
+      }
+    };
+    saveState(testProfile, worker.state);
+
+    const syncRes = await worker.syncRemoteConfig('sse');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(syncRes.ok, true);
+    assert(syncRes.changedRoles.includes('analyst'));
+    assert.strictEqual(worker.state.queue['555'].auto.next_retry_at, null, 'auto retry backoff should be cleared on role change');
+    assert.strictEqual(worker.state.queue['555'].impl.next_retry_at, null, 'impl retry backoff should be cleared on role change');
+    assert(ackPayload, 'ackRuntimeConfig should have been called');
+    assert.strictEqual(ackPayload.config_version, 'v-hot-99');
+    assert.strictEqual(ackPayload.effective_roles.analyst.cli, 'agy');
+    assert(!JSON.stringify(ackPayload).includes('tok_hot_secret_never_ack'), 'ack must never leak local token');
+    assert(!JSON.stringify(ackPayload).includes('local_secret_'), 'ack must never leak role token');
+  } finally {
+    WepivotApi.prototype.getRuntimeConfig = origGetRc;
+    WepivotApi.prototype.ackRuntimeConfig = origAckRc;
+    if (origHome === undefined) delete process.env.WEPIVOT_HOME;
+    else process.env.WEPIVOT_HOME = origHome;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
   console.log('verify_hot_routing_p0_p2: ALL PASSED');
 }
 
