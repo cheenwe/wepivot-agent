@@ -18,6 +18,7 @@ const {
 } = require('./executor');
 const { createWorktreeSandbox } = require('./worktree');
 const { describeAgent, toReportFields } = require('./agent_identity');
+const { buildExecutionChain, shouldFallbackToNextModel } = require('./model_router');
 const { getNodeId, generateRunId } = require('../daemon/scheduler');
 const { formatCorrections } = require('../tasks');
 const { sendAlert } = require('../alerts');
@@ -293,20 +294,45 @@ async function releaseStageClaim(roleApi, cfg, demandId, stage, role, log, reaso
  */
 async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = () => {}, overrideModel = '' } = {}) {
   const roleCfg = resolveRoleConfig(cfg, role);
-  if (!roleCfg || !roleCfg.enabled || !roleCfg.command) {
+  const remotePolicy = (cfg && cfg.remote_ai_policy) || {};
+  const isDeterministicRelease =
+    stage === 'merge_deploy' &&
+    roleCfg.deterministic !== false &&
+    remotePolicy.deterministic_release !== false;
+
+  if (!isDeterministicRelease && (!roleCfg || !roleCfg.enabled || !roleCfg.command)) {
     return { skipped: true, reason: `role_not_enabled:${role}` };
   }
-  const quotaPause = getQuotaPause(roleCfg.command);
-  if (quotaPause) {
-    log(`#${demandId} [${role}/${stage}] Provider（${quotaPause.key}）余额/配额不足暂停中，跳过认领`);
+  if (isDeterministicRelease && roleCfg && roleCfg.enabled === false) {
+    return { skipped: true, reason: `role_not_enabled:${role}` };
+  }
+
+  const rawExecChain = isDeterministicRelease
+    ? []
+    : buildExecutionChain({
+        cfg,
+        stage,
+        role,
+        command: roleCfg.command,
+        overrideModel,
+        readOnly: ['review', 'distill'].includes(stage)
+      });
+  const unpausedChain = rawExecChain.filter((step) => !getQuotaPause(step.command));
+  const execChain = unpausedChain.length ? unpausedChain : rawExecChain;
+
+  if (!isDeterministicRelease && getQuotaPause(roleCfg.command) && unpausedChain.length === 0) {
+    const quotaPause = getQuotaPause(roleCfg.command);
+    log(`#${demandId} [${role}/${stage}] Provider（${quotaPause.key}）及全部备选 CLI 均暂停中，跳过认领`);
     return { skipped: true, reason: 'quota_paused', failure_category: 'QUOTA_EXCEEDED' };
   }
 
   const roleApi = new WepivotApi({ ...cfg, token: roleCfg.token || cfg.token });
   const runId = generateRunId();
   const startedAtIso = new Date().toISOString();
-  const agentMeta = describeAgent(roleCfg.command);
-  const modelName = overrideModel || roleCfg.model || agentMeta.agent || 'default';
+  const agentMeta = isDeterministicRelease
+    ? { agent: 'deterministic', agent_label: '确定性门禁', agent_version: 'rule-v1', usage_source: 'unknown' }
+    : describeAgent((execChain[0] && execChain[0].command) || roleCfg.command);
+  const modelName = isDeterministicRelease ? 'rule-gate' : (overrideModel || roleCfg.model || agentMeta.agent || 'default');
 
   let demand = null;
   let injectedKnowledge = null;
@@ -339,6 +365,65 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
   }
 
   if (!demand) return { skipped: true, reason: 'demand_not_found' };
+
+  // P1-1: 冗余 distill 跳过（若开启 skip_post_release_distill 且本需求无打回纠偏记录）
+  if (
+    stage === 'distill' &&
+    remotePolicy.skip_post_release_distill === true &&
+    (!Array.isArray(demand.corrections) || demand.corrections.length === 0)
+  ) {
+    log(`#${demandId} [${role}/distill] 无打回纠偏记录，按策略跳过重复蒸馏`);
+    return { skipped: true, reason: 'skip_redundant_distill' };
+  }
+
+  // P1-1: 确定性 merge_deploy 门禁（0 LLM Token，核验 QA / Review / CI 三绿即直接确认发版）
+  if (isDeterministicRelease) {
+    const mode = String(demand.pipeline_mode || 'full');
+    const qaOk = mode === 'fast' || demand.qa_status === 'passed' || demand.qa_status === 'skipped';
+    const reviewVerdict = demand.review_report && demand.review_report.verdict;
+    const reviewOk = !reviewVerdict || reviewVerdict === 'approved';
+    const ciStatus = (demand.gitlab && demand.gitlab.pipeline_status) || '';
+    const ciOk = !ciStatus || ['success', 'passed'].includes(String(ciStatus).toLowerCase());
+    if (!qaOk || !reviewOk || !ciOk) {
+      const reasons = [
+        !qaOk ? `qa_status=${demand.qa_status || 'pending'}` : '',
+        !reviewOk ? `review=${reviewVerdict}` : '',
+        !ciOk ? `ci=${ciStatus}` : ''
+      ].filter(Boolean);
+      const reason = `确定性发版门禁未通过（${reasons.join('，')}），跳过自动发版`;
+      log(`#${demandId} [${role}/merge_deploy] ${reason}`);
+      await releaseStageClaim(roleApi, cfg, demandId, stage, role, log, reason);
+      return { skipped: true, reason };
+    }
+    const skipDistill =
+      remotePolicy.skip_post_release_distill === true &&
+      (!Array.isArray(demand.corrections) || demand.corrections.length === 0);
+    const releaseNote = `确定性发版门禁通过（mode=${mode}，qa=${demand.qa_status || 'skipped'}，review=${reviewVerdict || 'approved'}${ciStatus ? `，ci=${ciStatus}` : ''}），0 Token 自动确认`;
+    const submitResult = await roleApi.submitRelease(demandId, {
+      decision: 'confirmed',
+      release_note: releaseNote,
+      skip_distill: skipDistill
+    });
+    await roleApi.reportRun({
+      run_id: runId,
+      project_uuid: cfg.project_uuid || demand.project_uuid || '',
+      demand_id: Number(demandId),
+      node_id: getNodeId(),
+      stage: 'merge_deploy',
+      agent_role: role,
+      status: 'succeeded',
+      attempt: 1,
+      model: 'rule-gate',
+      duration_ms: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      ...toReportFields(agentMeta),
+      started_at: startedAtIso,
+      finished_at: new Date().toISOString()
+    }).catch(() => {});
+    log(`#${demandId} [${role}/merge_deploy] ${releaseNote}`);
+    return { ok: true, deterministic: true, runId, result: submitResult };
+  }
 
   // 2. 上报 AgentRun 启动
   try {
@@ -460,9 +545,15 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let totalDurationMs = 0;
+    let activeCmd = (execChain[0] && execChain[0].command) || roleCfg.command;
+    let activeStepModel = (execChain[0] && execChain[0].model) || overrideModel || roleCfg.model || '';
+    let execIdx = 0;
 
-    for (let attempt = 1; attempt <= ROLE_STAGE_MAX_ATTEMPTS; attempt += 1) {
+    for (let attempt = 1; attempt <= Math.max(ROLE_STAGE_MAX_ATTEMPTS, execChain.length); attempt += 1) {
       usedAttempts = attempt;
+      const step = execChain[Math.min(execIdx, execChain.length - 1)] || { command: activeCmd, model: activeStepModel };
+      activeCmd = step.command || roleCfg.command;
+      activeStepModel = step.model || '';
       const prevOutput = String((execRes && execRes.output) || '');
       const useContractRepair = attempt > 1 && Boolean(contractError);
       const attemptPrompt = useContractRepair
@@ -470,12 +561,12 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         : promptText;
       fs.writeFileSync(promptFile, attemptPrompt, 'utf8');
       log(
-        `#${demandId} [${role}/${stage}] 启动本地 CLI：${roleCfg.agent || agentMeta.agent}（model=${modelName}）${
-          attempt > 1 ? (useContractRepair ? '（契约自愈重试）' : '（瞬时失败重试）') : ''
+        `#${demandId} [${role}/${stage}] 启动本地 CLI：${step.cli || roleCfg.agent || agentMeta.agent}（model=${activeStepModel || modelName}）${
+          attempt > 1 ? (useContractRepair ? '（契约自愈重试）' : execIdx > 0 ? '（跨 CLI 降级重试）' : '（瞬时失败重试）') : ''
         }`
       );
       execRes = await executeAgentCli(cfg, {
-        command: roleCfg.command,
+        command: activeCmd,
         promptText: attemptPrompt,
         promptFile,
         demandId,
@@ -484,7 +575,7 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         timeoutMultiplier: roleCfg.timeout_multiplier || 2,
         idleTimeoutMinutes: roleCfg.idle_timeout_minutes || 10,
         logPrefix: `${role}-${stage}${attempt > 1 ? `-retry${attempt - 1}` : ''}`,
-        overrideModel: overrideModel || roleCfg.model || '',
+        overrideModel: activeStepModel,
         runId,
         stage,
         readOnly: ['review', 'distill'].includes(stage),
@@ -506,6 +597,17 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         const snippet = extractErrorSnippet(execRes.output);
         lastFailureCategory = cat;
         lastErrorSnippet = snippet || `exit=${execRes.code}`;
+        if (cat === 'QUOTA_EXCEEDED') {
+          setQuotaPause(activeCmd, snippet);
+        }
+        if (
+          execIdx + 1 < execChain.length &&
+          shouldFallbackToNextModel({ timedOut: execRes.timedOut, code: execRes.code, failureCategory: cat, output: execRes.output })
+        ) {
+          execIdx += 1;
+          log(`#${demandId} [${role}/${stage}] CLI 执行失败（${cat}），自动降级切换备选 CLI → ${execChain[execIdx].cli || 'fallback'}`);
+          continue;
+        }
         if (attempt < ROLE_STAGE_MAX_ATTEMPTS && ROLE_RETRYABLE_FAILURES.has(cat)) {
           log(`#${demandId} [${role}/${stage}] CLI 执行失败（${cat}），自动重试一次`);
           await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -535,7 +637,7 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
     if (lastFailureCategory) {
       const lastAgentMeta = (execRes && execRes.agent) || agentMeta;
       if (lastFailureCategory === 'QUOTA_EXCEEDED') {
-        const pause = setQuotaPause(roleCfg.command, lastErrorSnippet);
+        const pause = setQuotaPause(activeCmd, lastErrorSnippet);
         if (pause.shouldAlert) {
           sendAlert(cfg, {
             level: 'error',

@@ -648,6 +648,142 @@ function requireConfig(cfg) {
   return cfg;
 }
 
+/** 备份进程启动/本地文件刷新时的原始本地配置，便于后台切回「遵循本机配置」时无损还原 */
+function snapshotLocalConfig(cfg) {
+  if (!cfg) return null;
+  const clone = (obj) => JSON.parse(JSON.stringify(obj || {}));
+  cfg._local_snapshot = {
+    auto_analysis: clone(cfg.auto_analysis),
+    auto_implementation: clone(cfg.auto_implementation),
+    pipeline_roles: clone(cfg.pipeline_roles)
+  };
+  return cfg._local_snapshot;
+}
+
+/**
+ * 将平台下发的 GET /api/open/agent/runtime_config 原地热应用到内存中的 cfg 对象：
+ * - cli / model 为空时自动还原本地快照，不破坏用户本机默认配置
+ * - 绝不触碰任何 Token 字段（Token 始终仅存本机 0600 配置文件）
+ * @returns {{ changed: boolean, version: string, changedRoles: string[] }}
+ */
+function applyRemoteRuntimeConfig(cfg, remoteData) {
+  if (!cfg || !remoteData || typeof remoteData !== 'object') {
+    return { changed: false, version: '', changedRoles: [] };
+  }
+  const { normalizeCliKey, resolveCliPresetCommand } = require('../runner/model_router');
+  if (!cfg._local_snapshot) snapshotLocalConfig(cfg);
+  const snap = cfg._local_snapshot;
+  const routing =
+    remoteData.effective_role_routing && typeof remoteData.effective_role_routing === 'object'
+      ? remoteData.effective_role_routing
+      : {};
+  const remotePolicy =
+    remoteData.project_ai_policy && typeof remoteData.project_ai_policy === 'object'
+      ? remoteData.project_ai_policy
+      : {};
+
+  const prevVersion = cfg._remote_config_version || '';
+  const nextVersion = String(remoteData.version || '');
+  const changedRoles = [];
+
+  cfg.pipeline_roles = cfg.pipeline_roles || {};
+  const roleKeys = ['analyst', 'coder', 'qa', 'reviewer', 'releaser', 'approver'];
+  for (const roleKey of roleKeys) {
+    const localRole = JSON.parse(JSON.stringify((snap.pipeline_roles && snap.pipeline_roles[roleKey]) || {}));
+    const remoteRole = routing[roleKey] || {};
+    const prevRole = cfg.pipeline_roles[roleKey] || {};
+    const readOnly = ['analyst', 'reviewer', 'approver'].includes(roleKey);
+    const nextRole = { ...localRole };
+
+    if (remoteRole.enabled !== undefined && remoteRole.enabled !== null) {
+      nextRole.enabled = Boolean(remoteRole.enabled);
+    }
+    const cliKey = normalizeCliKey(remoteRole.cli || '');
+    if (cliKey) {
+      const cmd = resolveCliPresetCommand(cliKey, { readOnly, localCfg: snap });
+      if (cmd) {
+        nextRole.cli = cliKey;
+        nextRole.agent = cliKey === 'dsh' ? 'deepseek' : cliKey === 'cursor-agent' ? 'cursor' : cliKey === 'agy' ? 'antigravity' : cliKey;
+        nextRole.command = cmd;
+      }
+    }
+    if (typeof remoteRole.model === 'string' && remoteRole.model.trim()) {
+      nextRole.model = remoteRole.model.trim();
+    }
+    if (Array.isArray(remoteRole.fallback_clis)) {
+      nextRole.fallback_clis = remoteRole.fallback_clis.map(normalizeCliKey).filter(Boolean);
+    }
+    if (Array.isArray(remoteRole.fallback_models)) {
+      nextRole.fallback_models = remoteRole.fallback_models.map((m) => String(m || '').trim()).filter(Boolean);
+    }
+    if (typeof remoteRole.deterministic === 'boolean') {
+      nextRole.deterministic = remoteRole.deterministic;
+    }
+    if (typeof remoteRole.auto_confirm === 'boolean') {
+      nextRole.auto_confirm = remoteRole.auto_confirm;
+    }
+    if (typeof remoteRole.dry_run === 'boolean') {
+      nextRole.dry_run = remoteRole.dry_run;
+    }
+    if (Number(remoteRole.timeout_minutes) > 0) {
+      nextRole.timeout_minutes = Number(remoteRole.timeout_minutes);
+    }
+
+    // 保留本机专属 Token（绝不让远端覆盖）
+    if (prevRole.token || localRole.token) {
+      nextRole.token = prevRole.token || localRole.token;
+    }
+
+    const roleChanged =
+      prevRole.command !== nextRole.command ||
+      prevRole.model !== nextRole.model ||
+      prevRole.enabled !== nextRole.enabled ||
+      JSON.stringify(prevRole.fallback_clis || []) !== JSON.stringify(nextRole.fallback_clis || []) ||
+      JSON.stringify(prevRole.fallback_models || []) !== JSON.stringify(nextRole.fallback_models || []) ||
+      prevRole.deterministic !== nextRole.deterministic ||
+      prevRole.auto_confirm !== nextRole.auto_confirm ||
+      prevRole.dry_run !== nextRole.dry_run;
+    if (roleChanged) changedRoles.push(roleKey);
+    cfg.pipeline_roles[roleKey] = nextRole;
+  }
+
+  // 同步 analyst -> auto_analysis，coder -> auto_implementation（留空则自动回到本机快照）
+  const analystRemote = routing.analyst || {};
+  const localAuto = JSON.parse(JSON.stringify(snap.auto_analysis || {}));
+  const analystRole = cfg.pipeline_roles.analyst || {};
+  cfg.auto_analysis = {
+    ...localAuto,
+    ...(analystRemote.enabled !== undefined ? { enabled: Boolean(analystRemote.enabled) } : {}),
+    ...(normalizeCliKey(analystRemote.cli || '') && analystRole.command ? { command: analystRole.command } : {}),
+    ...(typeof analystRemote.model === 'string' && analystRemote.model.trim() ? { model: analystRemote.model.trim() } : {}),
+    ...(Array.isArray(analystRemote.fallback_clis) ? { fallback_clis: analystRole.fallback_clis || [] } : {}),
+    ...(Array.isArray(analystRemote.fallback_models) ? { fallback_models: analystRole.fallback_models || [] } : {})
+  };
+
+  const coderRemote = routing.coder || {};
+  const localImpl = JSON.parse(JSON.stringify(snap.auto_implementation || {}));
+  const coderRole = cfg.pipeline_roles.coder || {};
+  cfg.auto_implementation = {
+    ...localImpl,
+    ...(coderRemote.enabled !== undefined ? { enabled: Boolean(coderRemote.enabled) } : {}),
+    ...(normalizeCliKey(coderRemote.cli || '') && coderRole.command ? { command: coderRole.command } : {}),
+    ...(typeof coderRemote.model === 'string' && coderRemote.model.trim() ? { model: coderRemote.model.trim() } : {}),
+    ...(Array.isArray(coderRemote.fallback_clis) ? { fallback_clis: coderRole.fallback_clis || [] } : {}),
+    ...(Array.isArray(coderRemote.fallback_models) ? { fallback_models: coderRole.fallback_models || [] } : {})
+  };
+
+  const prevPolicyStr = JSON.stringify(cfg.remote_ai_policy || {});
+  cfg.remote_ai_policy = { ...remotePolicy };
+  const policyChanged = prevPolicyStr !== JSON.stringify(cfg.remote_ai_policy);
+
+  cfg._remote_config_version = nextVersion;
+  return {
+    changed: changedRoles.length > 0 || policyChanged || (Boolean(nextVersion) && nextVersion !== prevVersion),
+    version: nextVersion,
+    changedRoles
+  };
+}
+
 module.exports = {
   SHARED_DEFAULTS,
   AUTO_DEFAULTS,
@@ -656,6 +792,8 @@ module.exports = {
   DEFAULT_PIPELINE_ROLES,
   mergePipelineRoles,
   resolveRoleConfig,
+  snapshotLocalConfig,
+  applyRemoteRuntimeConfig,
   CONFIG_PATH,
   PROFILES_DIR,
   RUNTIME_DIR,

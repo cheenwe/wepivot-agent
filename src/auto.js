@@ -28,7 +28,7 @@ const { describeAgent, detectAgent, mergeAgentMeta, toReportFields } = require('
 const { validateAnalysisOutput, buildAnalysisFormatRepairPrompt } = require('./runner/contract');
 const { checkBudget, formatTokens } = require('./finops/tracker');
 const { recordProjectLesson, buildLessonsContextBlock } = require('./runner/lessons');
-const { buildModelChain, shouldFallbackToNextModel } = require('./runner/model_router');
+const { buildModelChain, buildExecutionChain, shouldFallbackToNextModel } = require('./runner/model_router');
 const { detectGitRepos } = require('./runner/worktree');
 const { redactSecrets } = require('./security/redactor');
 const { sendAlert } = require('./alerts');
@@ -338,11 +338,20 @@ async function analyzeDemand(
   if (!force && !auto.enabled) return { ok: false, reason: 'disabled' };
   if (!auto.command) return { ok: false, reason: 'no_command' };
 
-  // 认领前预算熔断与 Provider 余额/配额暂停检查（仅自动流触发时拦截；manual --force 显式放行）
+  // 认领前预算熔断与 Provider 余额/配额暂停检查（若配置了未暂停的跨 CLI 降级备选则不提前短路）
   if (!force) {
+    const preChain = buildExecutionChain({
+      cfg,
+      stage: 'analysis',
+      role: 'analyst',
+      demand,
+      overrideModel,
+      purpose: 'primary'
+    });
+    const hasRunnableStep = preChain.some((step) => !getQuotaPause(step.command));
     const quotaPause = getQuotaPause(auto.command);
-    if (quotaPause) {
-      log(`[QUOTA_EXCEEDED] #${demand.id} Provider（${quotaPause.key}）余额/配额不足暂停中，跳过自动分析认领`);
+    if (quotaPause && !hasRunnableStep) {
+      log(`[QUOTA_EXCEEDED] #${demand.id} Provider（${quotaPause.key}）及全部备选 CLI 均暂停中，跳过自动分析认领`);
       return {
         ok: false,
         reason: 'quota_paused',
@@ -523,15 +532,31 @@ async function analyzeDemand(
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
 
-  // 自动模型降级链：遇 MODEL_API_ERROR / CLI_TIMEOUT / 429 自动切换下一个 fallback_model 重试
-  for (let idx = 0; idx < modelChain.length; idx += 1) {
-    activeModel = modelChain[idx] || '';
+  // 自动跨 CLI + 模型降级链：遇 QUOTA_EXCEEDED / MODEL_API_ERROR / CLI_TIMEOUT 自动切换下一个备选模型或备选 CLI 重试
+  const rawExecChain = buildExecutionChain({
+    cfg,
+    stage: 'analysis',
+    role: 'analyst',
+    demand,
+    overrideModel,
+    purpose: 'primary'
+  });
+  const unpausedExecChain = rawExecChain.filter((step) => !getQuotaPause(step.command));
+  const execChain = unpausedExecChain.length ? unpausedExecChain : rawExecChain;
+  let activeCommand = (execChain[0] && execChain[0].command) || auto.command;
+
+  for (let idx = 0; idx < execChain.length; idx += 1) {
+    const step = execChain[idx];
+    activeCommand = step.command || auto.command;
+    activeModel = step.model || '';
     if (idx > 0) {
-      log(`#${demand.id} 主模型瞬态失败，自动降级切换模型重试 → ${activeModel || 'default'}`);
-      await pushLogs([`[fallback] 自动切换模型重试：${activeModel || 'default'}`], 'fallback');
+      const label = step.cli || activeModel || 'fallback';
+      log(`#${demand.id} 主 CLI/模型失败，自动降级切换 → ${label}${activeModel ? ` (${activeModel})` : ''}`);
+      await pushLogs([`[fallback] 自动切换 CLI/模型重试：${label}${activeModel ? ` (${activeModel})` : ''}`], 'fallback');
     }
+    agentMeta = mergeAgentMeta(agentMeta, describeAgent(activeCommand));
     result = await runAgent(cfg, promptFile, demand.id, {
-      auto,
+      auto: { ...auto, command: activeCommand },
       promptText,
       workspace: workspaceDir,
       overrideModel: activeModel,
@@ -550,8 +575,11 @@ async function analyzeDemand(
       code: result.code,
       output: result.output
     });
+    if (probeCat === 'QUOTA_EXCEEDED') {
+      setQuotaPause(activeCommand, extractErrorSnippet(result.output, 10, 400));
+    }
     if (
-      idx + 1 >= modelChain.length ||
+      idx + 1 >= execChain.length ||
       !shouldFallbackToNextModel({
         timedOut: result.timedOut,
         code: result.code,
@@ -589,7 +617,7 @@ async function analyzeDemand(
     fs.writeFileSync(repairPromptFile, repairPromptText, 'utf8');
 
     const repairResult = await runAgent(cfg, repairPromptFile, demand.id, {
-      auto: { ...auto, timeout_minutes: Math.min(Number(auto.timeout_minutes) || 20, 5) },
+      auto: { ...auto, command: activeCommand, timeout_minutes: Math.min(Number(auto.timeout_minutes) || 20, 5) },
       promptText: repairPromptText,
       workspace: workspaceDir,
       log_prefix: 'auto-repair',
@@ -669,7 +697,7 @@ async function analyzeDemand(
     }
     // QUOTA_EXCEEDED 全局暂停该 Provider（避免逐条打爆单需求熔断器）；AUTH_ERROR / BUDGET_EXCEEDED / CLI_CONFIG_ERROR 立即熔断并告警
     if (category === 'QUOTA_EXCEEDED') {
-      const pause = setQuotaPause(auto.command, snippet);
+      const pause = setQuotaPause(activeCommand, snippet);
       if (pause.shouldAlert) {
         sendAlert(cfg, {
           level: 'error',

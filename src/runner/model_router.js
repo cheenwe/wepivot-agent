@@ -4,6 +4,82 @@
 // 3. 遇到 MODEL_API_ERROR / CLI_TIMEOUT / 429 限流时自动沿 fallback_models 链路无感切换模型重试
 'use strict';
 
+const os = require('os');
+const path = require('path');
+
+const CLI_PRESETS = {
+  dsh: {
+    label: 'DeepSeek Harness',
+    defaultBin: '/usr/local/bin/dsh',
+    buildArgs: (readOnly) =>
+      readOnly
+        ? ['--profile', 'headless', '--patch', path.join(os.homedir(), '.dsh', 'headless-account.patch.yml'), '--permission-mode', 'read-only']
+        : ['--profile', 'headless', '--patch', path.join(os.homedir(), '.dsh', 'headless-account.patch.yml'), '--permission-mode', 'workspace-write', '--approval-policy', 'never']
+  },
+  'cursor-agent': {
+    label: 'Cursor CLI',
+    defaultBin: 'cursor-agent',
+    buildArgs: (readOnly) => (readOnly ? ['-p', '--mode', 'plan', '--trust'] : ['-p', '--trust'])
+  },
+  agy: {
+    label: 'Antigravity CLI',
+    defaultBin: 'agy',
+    buildArgs: (readOnly) =>
+      readOnly
+        ? ['--mode', 'plan', '--output-format', 'stream-json']
+        : ['--mode', 'accept-edits', '--dangerously-skip-permissions', '--output-format', 'stream-json']
+  },
+  claude: {
+    label: 'Claude Code',
+    defaultBin: 'claude',
+    buildArgs: (readOnly) => (readOnly ? ['-p'] : ['-p', '--permission-mode', 'acceptEdits'])
+  },
+  codex: {
+    label: 'Codex CLI',
+    defaultBin: 'codex',
+    buildArgs: (readOnly) => (readOnly ? ['exec', '-'] : ['exec', '--full-auto', '-'])
+  }
+};
+
+function normalizeCliKey(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'antigravity' || s === 'agy') return 'agy';
+  if (s === 'cursor' || s === 'cursor-agent') return 'cursor-agent';
+  if (s === 'deepseek' || s === 'dsh') return 'dsh';
+  if (s === 'claude' || s === 'claude-code') return 'claude';
+  if (s === 'codex' || s === 'codex-cli') return 'codex';
+  return CLI_PRESETS[s] ? s : '';
+}
+
+function resolveCliPresetCommand(cliKey, { readOnly = false, localCfg = null } = {}) {
+  const key = normalizeCliKey(cliKey);
+  if (!key || !CLI_PRESETS[key]) return '';
+
+  // dsh 优先复用本机已配置的 patch 路径，避免覆盖用户的账号补丁文件
+  if (key === 'dsh' && localCfg) {
+    const candidates = [
+      localCfg.auto_analysis && localCfg.auto_analysis.command,
+      localCfg.auto_implementation && localCfg.auto_implementation.command,
+      localCfg.pipeline_roles && localCfg.pipeline_roles.analyst && localCfg.pipeline_roles.analyst.command,
+      localCfg.pipeline_roles && localCfg.pipeline_roles.coder && localCfg.pipeline_roles.coder.command
+    ].filter(Boolean);
+    const dshCmd = candidates.find((c) => /(?:^|\/|\s)dsh(?:\s|$)/.test(String(c)));
+    if (dshCmd) {
+      const stripped = String(dshCmd)
+        .replace(/\s+--permission-mode\s+\S+/g, '')
+        .replace(/\s+--approval-policy\s+\S+/g, '')
+        .trim();
+      return readOnly
+        ? `${stripped} --permission-mode read-only`
+        : `${stripped} --permission-mode workspace-write --approval-policy never`;
+    }
+  }
+
+  const preset = CLI_PRESETS[key];
+  return [preset.defaultBin, ...preset.buildArgs(readOnly)].join(' ');
+}
+
 function normalizeModelList(raw) {
   if (Array.isArray(raw)) return raw.map((m) => String(m || '').trim()).filter(Boolean);
   if (typeof raw === 'string') {
@@ -69,7 +145,7 @@ function buildModelChain({ cfg = {}, stage = 'analysis', demand = null, override
   return chain;
 }
 
-/** 判断本次失败是否适合自动切换到下一个降级模型重试 */
+/** 判断本次失败是否适合自动切换到下一个降级模型或备选 CLI 重试 */
 function shouldFallbackToNextModel({ timedOut = false, code = 0, failureCategory = '', output = '' } = {}) {
   if (timedOut) return true;
   if (['MODEL_API_ERROR', 'CLI_TIMEOUT', 'QUOTA_EXCEEDED'].includes(failureCategory)) return true;
@@ -79,9 +155,76 @@ function shouldFallbackToNextModel({ timedOut = false, code = 0, failureCategory
   return false;
 }
 
+/**
+ * 构建支持「同 CLI 换模型 + 跨 CLI 降级」的有序执行链：
+ * - 先尝试主 command + modelChain（含 overrideModel、复杂度路由模型与同 CLI fallback_models）
+ * - 再按顺序追加 fallback_clis（通过 CLI_PRESETS 白名单生成安全只读/写命令）
+ */
+function buildExecutionChain({
+  cfg = {},
+  stage = 'analysis',
+  role = '',
+  command = '',
+  demand = null,
+  overrideModel = '',
+  purpose = 'primary',
+  readOnly = false
+} = {}) {
+  const effectiveRole = role || (stage === 'implementation' ? 'coder' : 'analyst');
+  const stageCfg = stage === 'implementation' ? cfg.auto_implementation || {} : cfg.auto_analysis || {};
+  const roleCfg = (cfg.pipeline_roles && cfg.pipeline_roles[effectiveRole]) || {};
+  const primaryCommand = String(command || roleCfg.command || stageCfg.command || '').trim();
+  const isReadOnly = readOnly || ['analysis', 'review', 'distill', 'approval'].includes(stage);
+
+  const modelChain = buildModelChain({ cfg, stage, demand, overrideModel, purpose });
+  const chain = [];
+  const seen = new Set();
+  const push = (cmd, model = '', cli = '') => {
+    const cleanCmd = String(cmd || '').trim();
+    const cleanModel = String(model || '').trim();
+    if (!cleanCmd) return;
+    const key = `${cleanCmd}::${cleanModel}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    chain.push({ command: cleanCmd, model: cleanModel, cli: cli || normalizeCliKey(cleanCmd.split(/\s+/)[0]) });
+  };
+
+  if (primaryCommand) {
+    if (role && !['analysis', 'implementation'].includes(stage)) {
+      push(primaryCommand, overrideModel || roleCfg.model || '', roleCfg.cli || '');
+      for (const fbModel of normalizeModelList(roleCfg.fallback_models)) {
+        push(primaryCommand, fbModel, roleCfg.cli || '');
+      }
+    } else {
+      for (const m of modelChain) {
+        push(primaryCommand, m, roleCfg.cli || '');
+      }
+    }
+  }
+
+  const fbClis = [
+    ...normalizeModelList(roleCfg.fallback_clis),
+    ...normalizeModelList(stageCfg.fallback_clis),
+    ...normalizeModelList(cfg.fallback_clis)
+  ];
+  for (const rawCli of fbClis) {
+    const cliKey = normalizeCliKey(rawCli);
+    const fbCmd = resolveCliPresetCommand(cliKey, { readOnly: isReadOnly, localCfg: cfg });
+    if (fbCmd && fbCmd !== primaryCommand) {
+      push(fbCmd, '', cliKey);
+    }
+  }
+
+  return chain;
+}
+
 module.exports = {
+  CLI_PRESETS,
+  normalizeCliKey,
+  resolveCliPresetCommand,
   normalizeModelList,
   assessComplexity,
   buildModelChain,
+  buildExecutionChain,
   shouldFallbackToNextModel
 };

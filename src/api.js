@@ -74,6 +74,14 @@ class WepivotApi {
     return this.request('GET', '/spec', { timeout: 60000 });
   }
 
+  // ---- 热配置（免重启拉取后台岗位 CLI 路由与项目 AI 策略）----
+  getRuntimeConfig(projectUuid = '') {
+    return this.request('GET', '/runtime_config', {
+      query: projectUuid ? { project_uuid: projectUuid } : {},
+      timeout: 15000
+    });
+  }
+
   // ---- 基础 ----
   ping() {
     return this.request('GET', '/ping');

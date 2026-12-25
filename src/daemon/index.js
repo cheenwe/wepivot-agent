@@ -9,7 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const { WepivotApi } = require('../api');
 const { SseClient } = require('../api/sse_client');
-const { HOME_DIR, loadGlobalConfig, resolveRoleConfig, listProfiles, loadConfig } = require('../config/loader');
+const { HOME_DIR, loadGlobalConfig, resolveRoleConfig, listProfiles, loadConfig, snapshotLocalConfig, applyRemoteRuntimeConfig } = require('../config/loader');
 const { loadState, saveState, rememberEvent, acquireLock, releaseLock } = require('../state');
 const { syncOnce } = require('../sync');
 const { dispatchDemand, isDemandClosedForAi, AI_STAGE_LABELS } = require('../tasks');
@@ -17,7 +17,7 @@ const { ensureRules } = require('../rules');
 const { analyzeDemand, killAgentProcesses } = require('../auto');
 const { implementDemand } = require('../runner/implementer');
 const { runRoleStage } = require('../runner/stage_runner');
-const { cancelRunProcess } = require('../runner/executor');
+const { cancelRunProcess, clearQuotaPause } = require('../runner/executor');
 const { pruneOrphanWorktrees } = require('../runner/worktree');
 const { sendAlert } = require('../alerts');
 const { FairConcurrencyGate, getNodeId, generateRunId, ensureRuntimeDirs } = require('./scheduler');
@@ -120,6 +120,7 @@ function createProfileWorker(cfg, gate) {
   const log = logger(cfg.name);
   const api = new WepivotApi(cfg);
   ensureRuntimeDirs(cfg.name);
+  snapshotLocalConfig(cfg);
   const state = loadState(cfg.name);
   const projectLimit = Number(cfg.max_concurrent_per_project) || 0;
   const runGated = (fn) => gate.run(cfg.name, projectLimit, fn);
@@ -128,14 +129,55 @@ function createProfileWorker(cfg, gate) {
   const approvalPending = new Set();
   const roleStagePending = new Set();
   const roleStageCooldown = new Map();
+  const roleStageDone = new Map();
   const roleStageFailures = new Map();
   const roleSkipLogged = new Set();
   const ROLE_STAGE_COOLDOWN_MS = 60 * 1000;
+  const MERGE_DEPLOY_IDEMPOTENCY_MS = 5 * 60 * 1000;
   const DISTILL_MAX_ATTEMPTS = 2;
   const DISTILL_BACKOFF_MS = [10 * 60 * 1000, 30 * 60 * 1000];
   const EMPTY_DIFF_COOLDOWN_MS = 15 * 60 * 1000;
   const syncErrorState = { count: 0, lastLoggedAt: 0 };
   const budgetReportedToday = new Set();
+  let lastRemoteRuntimeData = null;
+
+  const isDeterministicReleaseAllowed = (roleCfg) =>
+    Boolean(
+      roleCfg &&
+        roleCfg.enabled !== false &&
+        roleCfg.deterministic !== false &&
+        !(cfg.remote_ai_policy && cfg.remote_ai_policy.deterministic_release === false)
+    );
+
+  const syncRemoteConfig = async (reason = 'sync') => {
+    try {
+      const data = await api.getRuntimeConfig(cfg.project_uuid || '');
+      if (!data || typeof data !== 'object') return { ok: false, skipped: true };
+      lastRemoteRuntimeData = data;
+      const res = applyRemoteRuntimeConfig(cfg, data);
+      if (res.changedRoles.length > 0) {
+        clearQuotaPause();
+        log(
+          `[config] 已热更新岗位路由（来源=${reason}，版本=${res.version || '-'}，变更岗位=${res.changedRoles.join(',')}），已重置额度冷却`
+        );
+      } else if (res.changed && reason !== 'sync') {
+        log(`[config] 已同步远端运行策略（来源=${reason}，版本=${res.version || '-'}）`);
+      }
+      return { ok: true, ...res };
+    } catch (err) {
+      // 兼容旧版服务端（尚未上线 /runtime_config）或临时网络波动
+      if (err && (err.status === 404 || err.status === 405)) return { ok: false, skipped: true };
+      if (reason === 'sse') {
+        log(`[config] SSE 触发热更新拉取失败：${err.message}`);
+      }
+      return { ok: false, error: err.message };
+    }
+  };
+
+  const reapplyCachedRemoteConfig = () => {
+    if (!lastRemoteRuntimeData) return { changed: false, changedRoles: [] };
+    return applyRemoteRuntimeConfig(cfg, lastRemoteRuntimeData);
+  };
 
   const roleApiFor = (role) => {
     const rcfg = resolveRoleConfig(cfg, role);
@@ -414,15 +456,26 @@ function createProfileWorker(cfg, gate) {
   const scheduleRoleStage = (demandId, { stage, role, mention = null, overrideModel = '', force = false } = {}) => {
     const key = `${demandId}:${role}:${stage}`;
     const roleCfg = resolveRoleConfig(cfg, role);
-    if (!roleCfg || !roleCfg.enabled || !roleCfg.command) {
+    const allowDeterministic = stage === 'merge_deploy' && isDeterministicReleaseAllowed(roleCfg);
+    if (!allowDeterministic && (!roleCfg || !roleCfg.enabled || !roleCfg.command)) {
       if (!roleSkipLogged.has(key)) {
         roleSkipLogged.add(key);
         log(`#${demandId} [${role}/${stage}] 未启用自动 CLI，已跳过自动调度`);
       }
       return false;
     }
+    if (allowDeterministic && roleCfg && roleCfg.enabled === false) {
+      return false;
+    }
     roleSkipLogged.delete(key);
     if (roleStagePending.has(key)) return true;
+    // merge_deploy 幂等保护：刚成功确认发版的需求在冷却窗内不再重复触发
+    if (stage === 'merge_deploy') {
+      const doneAt = roleStageDone.get(key) || 0;
+      if (doneAt && Date.now() - doneAt < MERGE_DEPLOY_IDEMPOTENCY_MS) {
+        return true;
+      }
+    }
     if (!force) {
       const cooldownUntil = roleStageCooldown.get(key) || 0;
       if (Date.now() < cooldownUntil) return true;
@@ -432,15 +485,20 @@ function createProfileWorker(cfg, gate) {
     roleStagePending.add(key);
     runGated(async () => {
         try {
-          if (!(await checkBudgetOrTrip(demandId, stage))) return;
+          if (!allowDeterministic && !(await checkBudgetOrTrip(demandId, stage))) return;
           const out = await runRoleStage(cfg, demandId, { stage, role, mention, log, overrideModel });
           if (out && out.ok) {
             const entry = state.queue && state.queue[String(demandId)];
             const nextDemand = out.result && out.result.demand;
+            if (stage === 'merge_deploy') {
+              roleStageDone.set(key, Date.now());
+            }
             if (entry) {
               if (nextDemand && nextDemand.pipeline_stage) {
                 entry.pipeline_stage = nextDemand.pipeline_stage;
                 if (nextDemand.ai_stage) entry.ai_stage = nextDemand.ai_stage;
+              } else if (stage === 'merge_deploy') {
+                entry.pipeline_stage = 'done';
               } else if (stage === 'distill') {
                 entry.pipeline_stage = 'done';
               }
@@ -586,7 +644,7 @@ function createProfileWorker(cfg, gate) {
       }
       if (pStage === 'merge_deploy') {
         const releaserCfg = resolveRoleConfig(cfg, 'releaser');
-        if (releaserCfg.enabled && releaserCfg.auto_confirm && releaserCfg.command) {
+        if (releaserCfg.enabled && releaserCfg.auto_confirm && (releaserCfg.command || isDeterministicReleaseAllowed(releaserCfg))) {
           scheduleRoleStage(id, { stage: 'merge_deploy', role: 'releaser' });
         }
         continue;
@@ -701,7 +759,7 @@ function createProfileWorker(cfg, gate) {
       }
       if (evName === 'demand.merge_deploy') {
         const releaserCfg = resolveRoleConfig(cfg, 'releaser');
-        if (releaserCfg.enabled && releaserCfg.auto_confirm && releaserCfg.command) {
+        if (releaserCfg.enabled && releaserCfg.auto_confirm && (releaserCfg.command || isDeterministicReleaseAllowed(releaserCfg))) {
           scheduleRoleStage(demandId, { stage: 'merge_deploy', role: 'releaser', force: true });
         } else {
           sendAlert(cfg, {
@@ -920,6 +978,8 @@ function createProfileWorker(cfg, gate) {
     state,
     log,
     refreshRulesIfNeeded,
+    syncRemoteConfig,
+    reapplyCachedRemoteConfig,
     recoverStale: () => recoverStaleRuns(api, cfg, state, log),
     logSyncError: (err) => {
       syncErrorState.count += 1;
@@ -964,6 +1024,13 @@ async function runDaemons(configs) {
   const workers = [];
   const startedProfiles = new Set();
   const profileMtimes = new Map();
+  const globalConfigPath = path.join(HOME_DIR, 'config.json');
+  let lastGlobalConfigMtime = 0;
+  try {
+    lastGlobalConfigMtime = fs.statSync(globalConfigPath).mtimeMs;
+  } catch (_err) {
+    /* ignore */
+  }
   const lockedProfiles = [];
   const groups = new Map(); // key -> { members, stop }
   let resolveDone = null;
@@ -1058,6 +1125,7 @@ async function runDaemons(configs) {
       if (ctx.stopping || groupCtx.stopping) return;
       for (const w of groupWorkers) {
         try {
+          await w.syncRemoteConfig('sync');
           await w.refreshRulesIfNeeded();
           await w.runSync();
           w.clearSyncError();
@@ -1067,9 +1135,14 @@ async function runDaemons(configs) {
       }
     }, primary.cfg.sync_interval_ms || 5 * 60 * 1000);
 
-    // 启动即同步一次现有队列（不阻塞 SSE 建连）
+    // 启动即拉取远端岗位路由并同步一次现有队列（不阻塞 SSE 建连）
     for (const w of groupWorkers) {
-      void w.runSync().catch((err) => w.log(`[sync] 首次对账失败：${err.message}`));
+      void w
+        .syncRemoteConfig('startup')
+        .catch(() => {})
+        .finally(() => {
+          void w.runSync().catch((err) => w.log(`[sync] 首次对账失败：${err.message}`));
+        });
     }
 
     // 每 30 秒检查到期重试（额度/限流/网络类失败按 next_retry_at 退避后自动继续）
@@ -1128,6 +1201,15 @@ async function runDaemons(configs) {
           const rid = payload && payload.run_id;
           const killed = cancelRunProcess(rid);
           groupLog(`[sse] 收到 run_cancel：${rid || '-'}（${killed ? '已发送 SIGTERM 终止进程组' : '本机无该活跃进程'}）`);
+        } else if (eventName === 'config_updated') {
+          const targetProject = payload && payload.project_uuid;
+          const targets = targetProject ? routeWorkersForProject(targetProject) : groupWorkers;
+          groupLog(
+            `[sse] 收到 config_updated（reason=${(payload && payload.reason) || '-'}，project=${targetProject || 'all'}），正在热拉取配置…`
+          );
+          for (const w of targets) {
+            void w.syncRemoteConfig('sse');
+          }
         }
       },
       onFallback: () => {
@@ -1199,9 +1281,19 @@ async function runDaemons(configs) {
 
   refreshGroups();
 
-  // 每 60 秒热加载新增连接：新增项目无需重启守护进程，也不打断其它项目正在跑的 Agent
+  // 每 60 秒热加载新增连接与变更配置：无需重启守护进程，也不打断其它项目正在跑的 Agent
   const hotReload = async () => {
     if (ctx.stopping) return;
+    let globalChanged = false;
+    try {
+      const gm = fs.statSync(globalConfigPath).mtimeMs;
+      if (gm && lastGlobalConfigMtime && gm > lastGlobalConfigMtime) {
+        globalChanged = true;
+      }
+      if (gm) lastGlobalConfigMtime = gm;
+    } catch (_err) {
+      /* ignore */
+    }
     let names = [];
     try {
       names = listProfiles().map((p) => p.name);
@@ -1210,16 +1302,24 @@ async function runDaemons(configs) {
     }
     for (const name of names) {
       if (startedProfiles.has(name)) {
-        // 已加载连接的配置变更仍需重启生效，这里只做一次提示，避免误以为热加载能改配置
         try {
           const cfg = loadConfig({ profile: name });
           const mtime = cfg.profile_path ? fs.statSync(cfg.profile_path).mtimeMs : 0;
           const prev = profileMtimes.get(name) || 0;
-          if (mtime && prev && mtime > prev) {
-            profileMtimes.set(name, mtime);
-            logger(name)('[hot-reload] 连接配置已变更，重启守护进程后生效');
-          } else if (mtime && !prev) {
-            profileMtimes.set(name, mtime);
+          const profileChanged = Boolean(mtime && prev && mtime > prev);
+          if (mtime) profileMtimes.set(name, mtime);
+          if (profileChanged || globalChanged) {
+            const worker = workers.find((w) => w.cfg && w.cfg.name === name);
+            if (worker) {
+              worker.cfg.auto_analysis = cfg.auto_analysis;
+              worker.cfg.auto_implementation = cfg.auto_implementation;
+              worker.cfg.pipeline_roles = cfg.pipeline_roles;
+              snapshotLocalConfig(worker.cfg);
+              worker.reapplyCachedRemoteConfig();
+              clearQuotaPause();
+              void worker.syncRemoteConfig('local-reload');
+              worker.log('[hot-reload] 本地配置已免重启热更新');
+            }
           }
         } catch (_err) {
           /* ignore */

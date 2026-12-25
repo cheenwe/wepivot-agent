@@ -34,7 +34,7 @@ const {
 } = require('./contract');
 const { checkBudget, formatTokens } = require('../finops/tracker');
 const { evaluatePolicyGate } = require('./policy_gate');
-const { buildModelChain, shouldFallbackToNextModel } = require('./model_router');
+const { buildModelChain, buildExecutionChain, shouldFallbackToNextModel } = require('./model_router');
 const {
   recordProjectLesson,
   buildLessonsContextBlock,
@@ -410,9 +410,18 @@ async function implementDemand(
   if (!impl.command) return { ok: false, reason: 'no_command' };
 
   if (!force) {
+    const preChain = buildExecutionChain({
+      cfg,
+      stage: 'implementation',
+      role: 'coder',
+      demand,
+      overrideModel,
+      purpose: 'primary'
+    });
+    const hasRunnableStep = preChain.some((step) => !getQuotaPause(step.command));
     const quotaPause = getQuotaPause(impl.command);
-    if (quotaPause) {
-      log(`[QUOTA_EXCEEDED] #${demand.id} Provider（${quotaPause.key}）余额/配额不足暂停中，跳过自动实施认领`);
+    if (quotaPause && !hasRunnableStep) {
+      log(`[QUOTA_EXCEEDED] #${demand.id} Provider（${quotaPause.key}）及全部备选 CLI 均暂停中，跳过自动实施认领`);
       return {
         ok: false,
         reason: 'quota_paused',
@@ -612,14 +621,30 @@ async function implementDemand(
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
 
-    for (let idx = 0; idx < modelChain.length; idx += 1) {
-      currentModel = modelChain[idx] || '';
+    const rawExecChain = buildExecutionChain({
+      cfg,
+      stage: 'implementation',
+      role: 'coder',
+      demand,
+      overrideModel,
+      purpose: 'primary'
+    });
+    const unpausedExecChain = rawExecChain.filter((step) => !getQuotaPause(step.command));
+    const execChain = unpausedExecChain.length ? unpausedExecChain : rawExecChain;
+    let activeCommand = (execChain[0] && execChain[0].command) || impl.command;
+
+    for (let idx = 0; idx < execChain.length; idx += 1) {
+      const step = execChain[idx];
+      activeCommand = step.command || impl.command;
+      currentModel = step.model || '';
       if (idx > 0) {
-        log(`#${demand.id} 主模型瞬态失败，自动降级切换模型重试 → ${currentModel || 'default'}`);
-        await pushLogs([`[fallback] 自动切换模型重试：${currentModel || 'default'}`], 'fallback');
+        const label = step.cli || currentModel || 'fallback';
+        log(`#${demand.id} 主 CLI/模型失败，自动降级切换 → ${label}${currentModel ? ` (${currentModel})` : ''}`);
+        await pushLogs([`[fallback] 自动切换 CLI/模型重试：${label}${currentModel ? ` (${currentModel})` : ''}`], 'fallback');
       }
+      agentMeta = mergeAgentMeta(agentMeta, describeAgent(activeCommand));
       result = await runAgent(cfg, promptFile, demand.id, {
-        auto: impl,
+        auto: { ...impl, command: activeCommand },
         promptText,
         workspace: workDir,
         log_prefix: 'implement',
@@ -639,8 +664,11 @@ async function implementDemand(
         code: result.code,
         output: result.output
       });
+      if (probeCat === 'QUOTA_EXCEEDED') {
+        setQuotaPause(activeCommand, extractErrorSnippet(result.output, 10, 400));
+      }
       if (
-        idx + 1 >= modelChain.length ||
+        idx + 1 >= execChain.length ||
         !shouldFallbackToNextModel({
           timedOut: result.timedOut,
           code: result.code,
@@ -683,7 +711,7 @@ async function implementDemand(
       fs.writeFileSync(repairPromptFile, repairPromptText, 'utf8');
 
       const repairResult = await runAgent(cfg, repairPromptFile, demand.id, {
-        auto: impl,
+        auto: { ...impl, command: activeCommand },
         promptText: repairPromptText,
         workspace: workDir,
         log_prefix: `implement-repair-${repairRound}`,
@@ -747,7 +775,7 @@ async function implementDemand(
       fs.writeFileSync(formatPromptFile, formatPromptText, 'utf8');
 
       const formatResult = await runAgent(cfg, formatPromptFile, demand.id, {
-        auto: { ...impl, timeout_minutes: 3, idle_timeout_minutes: 2 },
+        auto: { ...impl, command: activeCommand, timeout_minutes: 3, idle_timeout_minutes: 2 },
         promptText: formatPromptText,
         workspace: workDir,
         log_prefix: 'implement-format-repair',
@@ -915,7 +943,7 @@ async function implementDemand(
       }
 
       if (category === 'QUOTA_EXCEEDED') {
-        const pause = setQuotaPause(impl.command, snippet);
+        const pause = setQuotaPause(activeCommand, snippet);
         if (pause.shouldAlert) {
           sendAlert(cfg, {
             level: 'error',
