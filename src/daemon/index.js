@@ -1201,8 +1201,22 @@ async function runDaemons(configs) {
     };
 
     // 定期全量对账循环（保底，SSE 模式下不轮询 /events，仅按 sync_interval_ms 轻量对账）
+    let lastReapAt = 0;
     const syncTimer = setInterval(async () => {
       if (ctx.stopping || groupCtx.stopping) return;
+      if (Date.now() - lastReapAt >= 10 * 60 * 1000 && typeof primary.api?.reapStaleLocks === 'function') {
+        lastReapAt = Date.now();
+        try {
+          const reapRes = await primary.api.reapStaleLocks();
+          const reapedDemands = Number(reapRes?.reaped_count || 0);
+          const reapedRuns = Number(reapRes?.reaped_runs || 0);
+          if (reapedDemands > 0 || reapedRuns > 0) {
+            primary.log(`[reap] 自动收割过期租约 ${reapedDemands} 条、超时运行 ${reapedRuns} 条`);
+          }
+        } catch (_err) {
+          /* ignore */
+        }
+      }
       for (const w of groupWorkers) {
         try {
           await w.syncRemoteConfig('sync');
