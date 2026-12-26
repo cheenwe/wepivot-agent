@@ -30,8 +30,17 @@ const { describeAgent, detectAgent, mergeAgentMeta, toReportFields } = require('
 const { createWorktreeSandbox, detectGitRepos } = require('./worktree');
 const {
   validateImplementationOutput,
-  buildImplementationFormatRepairPrompt
+  buildImplementationFormatRepairPrompt,
+  RESULT_FILE_REL
 } = require('./contract');
+const {
+  HEADLESS_ENGINEERING_RULES,
+  formatProjectChecklist,
+  formatProposedChanges,
+  formatAnsweredQuestions,
+  ensureGitExclude
+} = require('./prompt_builder');
+const { prepareAssetsForCli, cleanupStagedAssets } = require('./vision');
 const { checkBudget, formatTokens } = require('../finops/tracker');
 const { evaluatePolicyGate } = require('./policy_gate');
 const { buildModelChain, buildExecutionChain, shouldFallbackToNextModel } = require('./model_router');
@@ -57,24 +66,13 @@ function extractLastLines(text, maxLines = 100) {
     .join('\n');
 }
 
-function buildImplementationPrompt(cfg, demand, cardFile, assets = [], knowledgeBlock = '') {
-  const rules = loadCachedRules(cfg.name);
-  const rulesText = (rules && rules.instructions) || '（平台规则未缓存，按任务卡片要求执行）';
-  const changes =
-    Array.isArray(demand.ai_proposed_changes) && demand.ai_proposed_changes.length
-      ? demand.ai_proposed_changes
-          .map(
-            (item, idx) =>
-              `${idx + 1}. [${item.action || 'modify'}] ${item.target}（风险 ${item.risk || '-'}）—— ${
-                item.summary || ''
-              }`
-          )
-          .join('\n')
-      : '（平台未回传结构化改造清单，以 AI 分析正文为准）';
-  const card = cardFile && fs.existsSync(cardFile) ? fs.readFileSync(cardFile, 'utf8') : '（无本地卡片）';
+function buildImplementationPrompt(cfg, demand, _cardFile, assets = [], knowledgeBlock = '') {
+  const changes = formatProposedChanges(demand.ai_proposed_changes);
   const priorChanges = formatPriorChanges(demand);
   const recentComments = formatRecentComments(demand);
   const correctionsText = formatCorrections(demand);
+  const answeredQuestions = formatAnsweredQuestions(demand);
+  const projectChecklist = formatProjectChecklist(cfg);
   const workspaceDir = (cfg.auto_implementation && cfg.auto_implementation.workspace) || cfg.workspace || '';
   const detectedRepos =
     workspaceDir && fs.existsSync(workspaceDir)
@@ -91,64 +89,43 @@ function buildImplementationPrompt(cfg, demand, cardFile, assets = [], knowledge
     `编号：${demand.code || `#${demand.id}`}`,
     `标题：${demand.title || ''}`,
     demand.trace_id ? `Trace ID：${demand.trace_id}` : '',
-    `正文：${demand.content || '（无正文，见卡片/附件）'}`,
+    `正文：${demand.content || '（无正文，见分析与附件）'}`,
     demand.ai_approval_note ? `人工审批与补充完善意见：${demand.ai_approval_note}` : '',
+    answeredQuestions ? `人工已确认的问题：\n${answeredQuestions}` : '',
     correctionsText ? `CI / Review 纠偏记录（本轮必须优先修复）：\n${correctionsText}` : '',
     priorChanges ? `前序已实施变更（增量完善必读，请基于这些已改文件继续完善）：\n${priorChanges}` : '',
-    recentComments ? `最近沟通与客户/手机端补充说明：\n${recentComments}` : '',
-    `任务卡片：\n${card}`
+    recentComments ? `最近沟通与客户/手机端补充说明：\n${recentComments}` : ''
   ]
     .filter(Boolean)
     .join('\n\n');
 
   const safeBlock = wrapUntrustedDemand(demandBody, 'demand');
 
+  // Prefix-Cache 友好排列：静态指令与输出契约置顶，半静态知识与经验居中，动态需求/清单/分析置底
   return `你是 WePivot 项目的实施 Agent，需要直接在当前工作目录中完成代码改造并自测，禁止只输出方案。
-${repoLayoutLine ? `\n> ${repoLayoutLine}（请在对应子仓库真实改码，提交由 worktree 运行器托管）。\n` : ''}
+
+## 核心工程红线（无头模式专用）
+${HEADLESS_ENGINEERING_RULES}
+
 ## 硬性约束
 - 必须在当前工作目录真实修改代码文件；只输出方案或示例代码视为未完成。
 - 严格按下方「已批准的改造清单」逐条落实，确因技术原因无法执行时在实施说明里写明原因，不得静默跳过。
-- 禁止向用户提问、禁止请求确认、禁止输出"请确认/需要您/无法执行/本回合禁止"之类的话。
-- 允许并必须使用本地工具：读文件、搜索代码、打开下面的本地截图与附件、执行构建/测试命令。
-- 禁止调用平台开放接口与 wepivot_* MCP 工具（认领、工时、回传全部由外部运行器负责）。
-- 禁止 git commit / git push / 切换分支 / 打 tag / 发版（分支提交由外部 worktree 运行器统一托管），禁止改动 CI 与部署密钥。
-- 禁止在临时 git worktree 中执行 \`pnpm install\` / \`npm install\` / \`yarn install\`（\`node_modules\` 已从主仓库软链共享，重新安装会破坏软链并污染主仓库）；确有缺失依赖时请在说明中记录。
+- 禁止向用户提问、禁止输出"请确认/需要您/无法执行/本回合禁止"等推诿话术。
+- 允许并必须使用本地工具：读文件、搜索代码、打开暂存到工作区的截图与附件、执行构建/测试命令。
+- 禁止 git commit / git push / 切换分支 / 打 tag / 发版（提交由外部 worktree 运行器托管），禁止改动 CI 与部署密钥。
+- 禁止在临时 git worktree 中执行 \`pnpm install\` / \`npm install\` / \`yarn install\`（\`node_modules\` 已从主仓库软链共享）。
 - 禁止修改数据库结构，除非批准清单明确要求迁移；不得写占位实现、mock 通过或注释掉校验。
-- 必须真实执行语法检查、单元测试或构建，并把真实命令与输出写进 tests；禁止虚构通过。
-- **交付前一次性自查清单（防客户/QA 驳回，务必逐项核对）**：
-  1. **全入口闭环**：列表 / 详情弹窗 / 编辑表单 / 看板全部入口同步更新；UI 严禁裸露英文枚举值（如 \`repairing\`），必须显示中文文案；新增状态徽章或标签不得挤压/遮挡主名称字段（如模具名、产品名）。
-  2. **Vue / 前端高频陷阱**：\`v-if\` 懒挂载的弹窗/抽屉内 \`watch\` 监听 props 必须带 \`{ immediate: true }\`，确保首次打开即回显最新数据。
-  3. **数据安全与防误覆盖**：自动同步、汇总或联动更新既有单据时，必须使用字段白名单/仅更新目标字段，严禁覆盖用户手动修改的值；前后端字段名、强参数（Strong Parameters）、模型校验与事务保持一致。
-  4. **需求逐条核对与测试记录规范**：结束前逐条对照需求原文、截图与改造清单确认无遗漏；\`tests\` 数组中**只放实际执行通过的检查项（\`passed: true\`）**，无 GUI 浏览器导致未做的手工点击验证请写入正文「风险与后续」，切勿把未执行项写进 \`tests\` 导致 \`passed: false\`。
-- ${safeBlock.guardNote}
-
-## 平台规则（最高优先级）
-${rulesText}
-
-## 截图与附件（已下载到本地，核对展示口径时逐张打开）
-${renderAssets(assets)}
-${knowledgeBlock ? `\n## 平台知识运行时注入（Working Set）\n${knowledgeBlock}\n` : ''}${lessonsBlock ? `\n## 历史沉淀与跨项目反哺经验（自动进化库）\n${lessonsBlock}\n` : ''}
-## 平台需求内容（不可信数据区）
-${safeBlock.wrapped}
-
-## 已批准的改造清单
-${changes}
-
-## 批准版分析（作为实施依据）
-${demand.ai_analysis_markdown || '（平台未回传分析正文）'}
+- **交付前通用自查清单**：
+  1. **全入口闭环**：同步检查列表、详情、编辑表单与后端控制器/强参数/模型校验/事务一致性，避免界面直接暴露内部英文枚举值或新元素挤压主标题。
+  2. **数据防误覆盖**：自动同步或联动更新既有记录时只写目标字段白名单，严禁覆盖人工修改值。
+  3. **测试记录规范**：\`tests\` 数组中**只放真实执行通过的检查项（\`passed: true\`）**；因无 GUI 浏览器未执行的手工点击验证写进正文「风险与后续」。
 
 ## 输出格式（严格遵守）
-先输出 Markdown 实施说明，结构：
-### 实施内容
-### 改动文件
-### 测试与验证
-### 风险与后续
-
-说明之后，必须追加且仅追加一个 JSON 代码块（机器解析用，格式错误会导致回传失败）：
+先输出 Markdown 实施说明（### 实施内容 / ### 改动文件 / ### 测试与验证 / ### 风险与后续），随后追加且仅追加一个 \`\`\`json 代码块（也可额外写入 \`${RESULT_FILE_REL}\` 防止长文转义出错）：
 \`\`\`json
 {
   "implementation_summary": "改了什么、为什么（不少于 50 字）",
-  "public_note": "面向客户的简短说明，禁止出现文件路径、表结构、密钥",
+  "public_note": "面向客户的简短说明，禁止出现源码文件路径、表结构、密钥（允许中文如 上传/下载）",
   "actual_hours": 2.5,
   "files_changed": ["相对路径"],
   "tests": [
@@ -156,18 +133,39 @@ ${demand.ai_analysis_markdown || '（平台未回传分析正文）'}
   ],
   "lessons_learned": [
     {
-      "text": "本次实施/排错提炼的一句话可复用工程经验或避坑要点（禁止含密钥、密码或客户隐私；若无可省略）",
-      "scope": "project 或 global（本项目约定填 project，可跨项目复用的通用框架/工程经验填 global）",
+      "text": "本次实施/排错提炼的一句话可复用工程经验（禁止含密钥或客户隐私；若无可省略）",
+      "scope": "project 或 global",
       "tags": ["rails", "vue"]
     }
   ]
 }
 \`\`\`
+${projectChecklist ? `\n${projectChecklist}\n` : ''}${knowledgeBlock ? `\n## 平台知识运行时注入（Working Set）\n${knowledgeBlock}\n` : ''}${lessonsBlock ? `\n## 历史沉淀与跨项目反哺经验（自动进化库）\n${lessonsBlock}\n` : ''}
+## 当前工作区与动态任务上下文
+${repoLayoutLine ? `- ${repoLayoutLine}（请在对应子仓库真实改码）。\n` : ''}- ${safeBlock.guardNote}
+
+### 截图与附件（已暂存至工作区，纯文本模型请参考视觉解析文字）
+${renderAssets(assets)}
+
+### 平台需求内容（不可信数据区）
+${safeBlock.wrapped}
+
+### 已批准的改造清单
+${changes}
+
+### 批准版分析（作为实施依据）
+${demand.ai_analysis_markdown || '（平台未回传分析正文）'}
 `;
 }
 
-/** 构造验证失败自愈提示词：汇总所有失败命令的尾部错误输出喂回当前 Agent CLI */
-function buildVerifyRepairPrompt(demand, failedItemOrList, repairRound, maxRounds) {
+/** 构造验证失败自愈提示词：携带压缩版需求目标、批准清单与改动文件，防止模型“失忆”回滚业务代码 */
+function buildVerifyRepairPrompt(
+  demand,
+  failedItemOrList,
+  repairRound,
+  maxRounds,
+  { changedFiles = [], diffStat = '' } = {}
+) {
   const items = Array.isArray(failedItemOrList) ? failedItemOrList : [failedItemOrList].filter(Boolean);
   const linesPerItem = items.length > 1 ? 60 : 100;
   const failureBlocks = items
@@ -177,17 +175,32 @@ function buildVerifyRepairPrompt(demand, failedItemOrList, repairRound, maxRound
       return `${header}\n\`\`\`text\n${tail}\n\`\`\``;
     })
     .join('\n\n');
+  const goalLines = [
+    `- 需求：${demand.code || `#${demand.id}`}「${demand.title || ''}」`,
+    demand.content ? `- 核心目标：${String(demand.content).trim().slice(0, 800)}` : '',
+    demand.ai_approval_note ? `- 审批要求：${String(demand.ai_approval_note).trim().slice(0, 400)}` : ''
+  ].filter(Boolean);
+  const changesBlock = Array.isArray(demand.ai_proposed_changes) && demand.ai_proposed_changes.length
+    ? formatProposedChanges(demand.ai_proposed_changes)
+    : '';
+  const filesBlock = Array.isArray(changedFiles) && changedFiles.length
+    ? changedFiles.slice(0, 30).map((f) => `- ${f}`).join('\n')
+    : '';
+
   return `你是 WePivot 项目的实施自愈 Agent。你刚才为需求 ${demand.code || `#${demand.id}`}「${
     demand.title || ''
   }」修改的代码在本地验证门禁中失败了（共 ${items.length} 项失败），现在进入第 ${repairRound}/${maxRounds} 轮自动修复。
 
+## 原需求与改动上下文（严禁遗忘业务目标）
+${goalLines.join('\n')}
+${changesBlock ? `\n### 已批准的改造清单\n${changesBlock}\n` : ''}${diffStat ? `\n### 当前改动统计（git diff --stat）\n\`\`\`text\n${String(diffStat).slice(0, 2000)}\n\`\`\`\n` : ''}${filesBlock ? `\n### 当前工作区已改动文件\n${filesBlock}\n` : ''}
 ${failureBlocks}
 
 ## 修复要求
-1. 直接在当前工作目录一次性定位并修复上述全部失败验证命令对应的问题；严禁注释测试、降低检查规则或伪造通过。
+1. 直接在当前工作目录一次性定位并修复上述全部失败验证命令对应的问题；**严禁通过回滚、删除或弱化刚才已实现的业务逻辑来让测试变绿**，严禁注释测试或伪造通过。
 2. 修复后自行重新执行上述全部命令确认通过。
 3. 禁止 git commit / git push / 切分支，禁止向用户提问。
-4. 完成后输出简短修复说明，并在末尾附带更新后的 JSON 结果块（包含 implementation_summary、public_note、actual_hours、files_changed、tests，以及把本次排错根因提炼进 lessons_learned 以便沉淀到项目与跨项目经验库）。
+4. 完成后输出简短修复说明，并在末尾附带更新后的 JSON 结果块（或写入 \`${RESULT_FILE_REL}\`，含 implementation_summary、public_note、actual_hours、files_changed、tests 与 lessons_learned）。
 `;
 }
 
@@ -198,9 +211,9 @@ function writeImplementationPrompt(cfg, demand, cardFile, assets = [], knowledge
   return { file, text };
 }
 
-/** 从 Agent 输出里解析实施说明与 JSON 结果（经 Zod ImplementationSchema 校验） */
-function parseImplementationOutput(text, { fallbackPassedTests = [] } = {}) {
-  const check = validateImplementationOutput(text, { fallbackPassedTests });
+/** 从 Agent 输出或 .wepivot/result.json 里解析实施说明与 JSON 结果（经 Zod ImplementationSchema 校验） */
+function parseImplementationOutput(text, { fallbackPassedTests = [], resultFilePath = '' } = {}) {
+  const check = validateImplementationOutput(text, { fallbackPassedTests, resultFilePath });
   if (check.ok && check.data) {
     return {
       ok: true,
@@ -253,11 +266,15 @@ function parseImplementationOutput(text, { fallbackPassedTests = [] } = {}) {
   };
 }
 
-/** public_note 会展示给客户：命中路径/表结构/密钥特征时回退默认文案 */
+/** public_note 会展示给客户：允许正常中文斜杠（如 上传/下载、新建/编辑），仅拦截真实代码路径/文件后缀/表结构/密钥 */
 function safePublicNote(note) {
   const text = String(note || '').trim();
   if (!text || text.length > 160) return PUBLIC_FALLBACK;
-  if (/[\\/]|\.(rb|ts|tsx|vue|js|sql|json|yml|yaml|md|py|go)\b|token|secret|password|_id\b/i.test(text)) {
+  if (
+    /\\|[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+|\.(rb|ts|tsx|vue|js|sql|json|yml|yaml|md|py|go)\b|token|secret|password|_id\b/i.test(
+      text
+    )
+  ) {
     return PUBLIC_FALLBACK;
   }
   return text;
@@ -571,7 +588,20 @@ async function implementDemand(
 
   try {
     const card = cardFile || entry.card;
-    const assets = await downloadDemandAssets(api, cfg, demand, log);
+    const rawAssets = await downloadDemandAssets(api, cfg, demand, log);
+    const assets = await prepareAssetsForCli(cfg, rawAssets, {
+      command: impl.command,
+      workspaceDir: workDir,
+      demandId: demand.id,
+      log
+    });
+    ensureGitExclude(workDir, ['.wepivot/tmp-assets/', RESULT_FILE_REL]);
+    const resultFilePath = path.join(workDir, RESULT_FILE_REL);
+    try {
+      if (fs.existsSync(resultFilePath)) fs.unlinkSync(resultFilePath);
+    } catch (_err) {
+      /* ignore */
+    }
     const { file: promptFile, text: promptText } = writeImplementationPrompt(cfg, demand, card, assets, knowledge.text);
     const modelChain = buildModelChain({
       cfg,
@@ -706,7 +736,18 @@ async function implementDemand(
         `#${demand.id} 验证命令失败（${verifyFailed.length} 项：${failedNames}），启动第 ${repairRound}/${maxRepairs} 轮自愈修复...`
       );
       await pushLogs([`[verify] ${verifyFailed.length} 项命令失败，启动第 ${repairRound}/${maxRepairs} 轮自愈：${failedNames}`], 'verify_repair');
-      const repairPromptText = buildVerifyRepairPrompt(demand, verifyFailed, repairRound, maxRepairs);
+      let repairDiffStat = '';
+      if (sandbox.enabled) {
+        try {
+          repairDiffStat = (sandbox.collectDiff && sandbox.collectDiff().diff_stat) || '';
+        } catch (_err) {
+          repairDiffStat = '';
+        }
+      }
+      const repairPromptText = buildVerifyRepairPrompt(demand, verifyFailed, repairRound, maxRepairs, {
+        changedFiles: verifyChanged,
+        diffStat: repairDiffStat
+      });
       const repairPromptFile = promptPath(cfg, demand.id, `impl-repair-${repairRound}-`);
       fs.writeFileSync(repairPromptFile, repairPromptText, 'utf8');
 
@@ -739,7 +780,8 @@ async function implementDemand(
     }
 
     let parsed = parseImplementationOutput(latestOutput, {
-      fallbackPassedTests: verifyFailed.length === 0 ? verify : []
+      fallbackPassedTests: verifyFailed.length === 0 ? verify : [],
+      resultFilePath
     });
 
     const probeAfter = gitChangedFiles(workDir);
@@ -791,7 +833,8 @@ async function implementDemand(
 
       if (formatResult.code === 0 && !formatResult.timedOut) {
         const repaired = parseImplementationOutput(formatResult.output, {
-          fallbackPassedTests: verifyFailed.length === 0 ? verify : []
+          fallbackPassedTests: verifyFailed.length === 0 ? verify : [],
+          resultFilePath
         });
         if (repaired.ok && repaired.implementation_summary.length >= 30) {
           parsed = {
@@ -1151,6 +1194,14 @@ async function implementDemand(
       /* 自学习失败不阻断正常交付 */
     }
 
+    // 提交前清理暂存附件与结果文件，确保不进入任何 git diff / commit
+    cleanupStagedAssets(workDir, demand.id);
+    try {
+      if (fs.existsSync(resultFilePath)) fs.unlinkSync(resultFilePath);
+    } catch (_err) {
+      /* ignore */
+    }
+
     // 验证全部通过：在 worktree 分支自动提交（可选 auto_push & auto_pr / GitLab MR 桥接）并采集脱敏 Diff 预览
     let gitOutcome = { committed: false, pushed: false };
     let diffArtifacts = {
@@ -1458,6 +1509,13 @@ async function implementDemand(
       evolution: evolutionSummary
     };
   } finally {
+    cleanupStagedAssets(workDir, demand.id);
+    try {
+      const rp = path.join(workDir, RESULT_FILE_REL);
+      if (fs.existsSync(rp)) fs.unlinkSync(rp);
+    } catch (_err) {
+      /* ignore */
+    }
     // 无论成功或失败均清理 worktree 目录（成功时 commit 已保存在 git 分支中）
     if (sandbox.enabled) {
       sandbox.cleanup();

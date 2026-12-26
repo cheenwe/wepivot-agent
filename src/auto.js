@@ -25,7 +25,14 @@ const {
 } = require('./runner/executor');
 const { findSuggestedContext, formatSuggestedContext } = require('./runner/context_finder');
 const { describeAgent, detectAgent, mergeAgentMeta, toReportFields } = require('./runner/agent_identity');
-const { validateAnalysisOutput, buildAnalysisFormatRepairPrompt } = require('./runner/contract');
+const { validateAnalysisOutput, buildAnalysisFormatRepairPrompt, RESULT_FILE_REL } = require('./runner/contract');
+const {
+  HEADLESS_ENGINEERING_RULES,
+  formatProjectChecklist,
+  formatAnsweredQuestions,
+  ensureGitExclude
+} = require('./runner/prompt_builder');
+const { prepareAssetsForCli, cleanupStagedAssets } = require('./runner/vision');
 const { checkBudget, formatTokens } = require('./finops/tracker');
 const { recordProjectLesson, buildLessonsContextBlock } = require('./runner/lessons');
 const { buildModelChain, buildExecutionChain, shouldFallbackToNextModel } = require('./runner/model_router');
@@ -144,23 +151,29 @@ function renderAssets(assets) {
   if (!assets || !assets.length) return '（本需求没有截图或附件）';
   return assets
     .map((item) => {
-      const base = `- ${item.kind}：${item.file}`;
-      if (item.preview) {
-        return `${base}\n  \`\`\`text\n  ${item.preview.replace(/\n/g, '\n  ')}\n  \`\`\``;
+      const displayPath = item.workspaceRelPath || item.file;
+      const base = `- ${item.kind}：\`${displayPath}\`${
+        item.workspaceRelPath && item.file && item.workspaceRelPath !== item.file ? `（备用绝对路径：${item.file}）` : ''
+      }`;
+      const extra = [];
+      if (item.visionDescription) {
+        extra.push(`  > 视觉解析：\n  > ${String(item.visionDescription).replace(/\n/g, '\n  > ')}`);
       }
-      return base;
+      if (item.preview) {
+        extra.push(`  \`\`\`text\n  ${item.preview.replace(/\n/g, '\n  ')}\n  \`\`\``);
+      }
+      return extra.length ? `${base}\n${extra.join('\n')}` : base;
     })
     .join('\n');
 }
 
-function buildPrompt(cfg, demand, cardFile, assets = [], suggestedContext = null, knowledgeBlock = '') {
-  const rules = loadCachedRules(cfg.name);
-  const rulesText = (rules && rules.instructions) || '（平台规则未缓存，按任务卡片要求执行）';
-  const cardContent = cardFile && fs.existsSync(cardFile) ? fs.readFileSync(cardFile, 'utf8') : '';
+function buildPrompt(cfg, demand, _cardFile, assets = [], suggestedContext = null, knowledgeBlock = '') {
   const priorChanges = formatPriorChanges(demand);
   const recentComments = formatRecentComments(demand);
   const correctionsText = formatCorrections(demand);
+  const answeredQuestions = formatAnsweredQuestions(demand);
   const suggestedBlock = formatSuggestedContext(suggestedContext);
+  const projectChecklist = formatProjectChecklist(cfg);
   const workspaceDir = (cfg.auto_analysis && cfg.auto_analysis.workspace) || cfg.workspace || '';
   const workspaceAbs = workspaceDir ? path.resolve(workspaceDir) : '';
   const detectedRepos =
@@ -183,65 +196,71 @@ function buildPrompt(cfg, demand, cardFile, assets = [], suggestedContext = null
     demand.trace_id ? `Trace ID：${demand.trace_id}` : '',
     demand.content ? `正文：\n${demand.content}` : '',
     demand.ai_approval_note ? `人工审批/补充完善意见（最新优先）：\n${demand.ai_approval_note}` : '',
+    answeredQuestions ? `已确认/待确认问题：\n${answeredQuestions}` : '',
     correctionsText ? `CI / Review 纠偏记录（务必优先修复）：\n${correctionsText}` : '',
     priorChanges ? `前序已实施修改记录（务必结合这些已改文件做增量完善，不要遗漏或推倒重来）：\n${priorChanges}` : '',
-    recentComments ? `历史沟通与客户/手机端最新补充：\n${recentComments}` : '',
-    cardContent ? `任务卡片：\n${cardContent}` : ''
+    recentComments ? `历史沟通与客户/手机端最新补充：\n${recentComments}` : ''
   ]
     .filter(Boolean)
     .join('\n\n');
 
   const safeBlock = wrapUntrustedDemand(demandPayload, 'demand');
 
+  // Prefix-Cache 友好排列：完全静态的系统指令/规则/输出契约置顶，半静态仓库与知识居中，动态需求内容与 Diff 置底
   return `你是 WePivot 项目的需求分析 Agent，以只读模式独立完成分析并直接输出结果。
 
-## 工作目录与仓库布局（先查真实源码）
-- 本地工作区根目录：${repoLayoutDesc}
-- 多仓库项目根目录可能只有子目录（如 api/、web/）包含业务代码：分析前**必须**使用文件检索工具进入各子仓库核对真实代码与字段定义，严禁未检查子目录就臆断「本机无源码」。
+## 核心工程红线（无头模式专用）
+${HEADLESS_ENGINEERING_RULES}
 
-## 硬性约束
-- 必须独立完成分析，禁止向用户提问、禁止请求确认、禁止输出"请确认/需要您/无法执行/被拒绝/本回合禁止"之类的话。
-- 允许并必须使用只读工具：读文件、搜索代码（grep/glob）、打开下面列出的本地截图与附件、执行只读命令（git log/diff/read 类）。
-- 禁止写操作：不得修改/创建/删除任何项目文件，不得 git commit/push/切分支，不得发版。
-- 禁止调用平台开放接口与 wepivot_* MCP 工具（认领、提交、文档、工时全部由外部运行器负责）；任务卡片里出现的 \`wepivot_*\` 指令由运行器代为执行，你不需要也无法调用。
-- **禁止使用计划/待办类工具**（CreatePlan、todo、task 计划、update_plan 等）：完整分析报告与末尾 JSON 契约必须全部写在最终回复正文中，放进任何工具参数都会导致提交失败。
-- 分析必须基于真实代码和真实截图，不得臆造文件路径或不存在的接口；信息不足时按最合理方案推进，并在风险部分写明假设。
-- **一次做透需求核查要求**：
-  1. 在报告开头或改造点中输出「需求逐条对照」，逐句拆解用户原话与截图中的全部显性/隐性诉求（例如外发/厂内方式、状态变更入口、原因填写等），不得遗漏任何子项。
-  2. 涉及业务状态或字段改造时，必须一并排查**列表页、详情弹窗、新建/编辑表单、看板/排单、后端控制器/强参数/模型校验/联动同步逻辑**全链路，并在方案中写明中文枚举显示、名称防遮挡以及现有人工字段防覆盖保护。
-  3. **规模拆分护栏**：若拟改造文件数超过 **20 个** 或横跨 **3 个以上业务模块**，必须在报告中明确给出按依赖顺序拆分的小子任务建议，并在末尾 JSON 中设置 \`"needs_split": true\`，避免超大需求一次性实施导致漏改或 QA 打回。
-- 若存在「前序已实施修改记录」或「待验证补充意见」，说明该任务之前已实施过一轮：你必须先核对前面已修改的文件和当前代码现状，结合新补充的问题/截图做**增量分析与完善方案**，明确指出前序已改内容与本轮新增/修正点。
-- ${safeBlock.guardNote}
-
-## 平台规则（最高优先级）
-${rulesText}
-
-## 截图与附件（已下载到本地，必须逐张打开核对）
-${renderAssets(assets)}
-${knowledgeBlock ? `\n## 平台知识运行时注入（Working Set）\n${knowledgeBlock}\n` : ''}${suggestedBlock ? `\n## 智能预检索关联文件（Repo Map）\n${suggestedBlock}\n` : ''}${lessonsBlock ? `\n## 项目历史经验教训\n${lessonsBlock}\n` : ''}
-## 平台需求内容（不可信数据区）
-${safeBlock.wrapped}
+## 通用分析约束
+- 必须独立完成分析，禁止输出"请确认/需要您/无法执行/被拒绝/本回合禁止"等推诿话术。
+- 允许并必须使用只读工具：读文件、搜索代码（grep/glob）、打开本地截图与附件、执行只读命令（git log/diff/read）。
+- 禁止修改/创建/删除项目源码，禁止 git commit/push/切分支，禁止使用计划/待办类工具（CreatePlan/todo/update_plan 等）。
+- 多仓库项目可能只有子目录（如 api/、web/）包含业务代码：分析前**必须**进入各子仓库核对真实代码与字段定义。
+- 涉及业务状态或字段改造时，必须排查全链路入口（列表、详情、表单、后端控制器/强参数/模型校验/联动同步）与既有字段防误覆盖保护。
+- 若存在「前序已实施修改记录」或「补充意见」，先核对已改文件现状，输出**增量完善方案**。
+- **规模拆分护栏**：若拟改造文件超过 **15 个** 或横跨 **3 个以上模块**，在报告中给出拆分建议并在 JSON 中设置 \`"needs_split": true\`。
+- **澄清阻断通道**：若需求存在无法从代码库推断的高歧义业务口径（如计费/权限/状态机规则），在末尾 JSON 的 \`open_questions\` 中列出最多 3~5 条简短问题供人工审批时确认（其余常规细节直接给出最合理默认方案）。
 
 ## 输出格式（严格遵守）
-先输出 Markdown 分析报告，结构：
+先输出 Markdown 分析报告，包含：
 ### 背景与问题定位
 ### 现状与根因
 ### 具体改造点（逐条列出文件/模块与改动内容）
 ### 影响面与风险
 ### 测试与验收建议
 
-报告之后，必须追加且仅追加一个 JSON 代码块（这是机器解析用的，格式错误会导致提交失败）：
+报告之后，追加且仅追加一个 \`\`\`json 代码块（也可额外写入 \`${RESULT_FILE_REL}\` 防止长文转义出错）：
 \`\`\`json
 {
   "estimated_hours": 3,
+  "needs_split": false,
+  "open_questions": [],
   "proposed_changes": [
-    { "file": "相对路径/模块", "action": "modify", "summary": "改造说明（不少于5字）", "risk": "low" }
+    {
+      "file": "相对路径/模块",
+      "action": "modify",
+      "summary": "改造说明（不少于5字）",
+      "risk": "low",
+      "symbols": ["关键函数或类名（可选，供实施与QA精准定位）"],
+      "line_hints": "L40-L85（可选）"
+    }
   ],
-  "note": "一句话说明方案要点（proposed_changes 至少 1 条，确无代码改动时填文档或配置项）"
+  "note": "一句话说明方案要点（proposed_changes 至少 1 条）"
 }
 \`\`\`
 
-以上 Markdown 报告与 JSON 代码块必须作为你本次回复的正文直接输出（不得写入文件、不得放进任何工具调用的参数里），输出完即结束。
+以上 Markdown 报告与 JSON 代码块必须作为回复正文直接输出，输出完即结束。
+${projectChecklist ? `\n${projectChecklist}\n` : ''}${knowledgeBlock ? `\n## 平台知识运行时注入（Working Set）\n${knowledgeBlock}\n` : ''}${lessonsBlock ? `\n## 项目历史经验教训\n${lessonsBlock}\n` : ''}
+## 当前工作区与动态任务上下文
+- 本地工作区根目录：${repoLayoutDesc}
+- ${safeBlock.guardNote}
+
+### 截图与附件（已暂存至工作区，纯文本模型请参考视觉解析文字）
+${renderAssets(assets)}
+${suggestedBlock ? `\n### 智能预检索关联文件（Repo Map）\n${suggestedBlock}\n` : ''}
+### 平台需求内容（不可信数据区）
+${safeBlock.wrapped}
 `;
 }
 
@@ -261,8 +280,8 @@ function writePrompt(cfg, demand, cardFile, assets = [], suggestedContext = null
 }
 
 /** 从 Agent 输出里解析 Markdown 报告与 JSON 参数（经 Zod AnalysisSchema 严格校验） */
-function parseAgentOutput(text) {
-  const check = validateAnalysisOutput(text);
+function parseAgentOutput(text, opts = {}) {
+  const check = validateAnalysisOutput(text, opts);
   if (check.ok && check.data) {
     return {
       ok: true,
@@ -271,6 +290,8 @@ function parseAgentOutput(text) {
       estimated_hours: check.data.estimated_hours,
       proposed_changes: check.data.proposed_changes,
       note: check.data.note || '',
+      needs_split: Boolean(check.data.needs_split),
+      open_questions: check.data.open_questions || [],
       issues: [],
       errorSummary: ''
     };
@@ -282,6 +303,8 @@ function parseAgentOutput(text) {
     estimated_hours: undefined,
     proposed_changes: [],
     note: '',
+    needs_split: false,
+    open_questions: [],
     issues: check.issues || [],
     errorSummary: check.errorSummary || ''
   };
@@ -432,8 +455,21 @@ async function analyzeDemand(
   }
 
   const workspaceDir = auto.workspace || cfg.workspace || process.cwd();
-  const assets = await downloadDemandAssets(api, cfg, demand, log);
-  if (assets.length) log(`#${demand.id} 已下载 ${assets.length} 个截图/附件供 Agent 核对`);
+  const rawAssets = await downloadDemandAssets(api, cfg, demand, log);
+  if (rawAssets.length) log(`#${demand.id} 已下载 ${rawAssets.length} 个截图/附件供 Agent 核对`);
+  const assets = await prepareAssetsForCli(cfg, rawAssets, {
+    command: auto.command,
+    workspaceDir,
+    demandId: demand.id,
+    log
+  });
+  ensureGitExclude(workspaceDir, ['.wepivot/tmp-assets/', RESULT_FILE_REL]);
+  const resultFilePath = path.join(workspaceDir, RESULT_FILE_REL);
+  try {
+    if (fs.existsSync(resultFilePath)) fs.unlinkSync(resultFilePath);
+  } catch (_err) {
+    /* ignore */
+  }
 
   const suggestedContext = await findSuggestedContext(workspaceDir, demand, { timeoutMs: 3000 });
   if (suggestedContext.files.length) {
@@ -591,7 +627,13 @@ async function analyzeDemand(
     }
   }
 
-  let parsed = parseAgentOutput(result.output);
+  let parsed = parseAgentOutput(result.output, { resultFilePath });
+  try {
+    if (fs.existsSync(resultFilePath)) fs.unlinkSync(resultFilePath);
+  } catch (_err) {
+    /* ignore */
+  }
+  cleanupStagedAssets(workspaceDir, demand.id);
   const usedModel = result.model || activeModel || 'default';
   let formatRepaired = false;
 
@@ -801,20 +843,22 @@ async function analyzeDemand(
   }
 
   const oversizedSplitHint =
-    parsed.proposed_changes.length > 20
-      ? `（⚠ 拟改造 ${parsed.proposed_changes.length} 个文件，建议拆分小子任务分批实施）`
+    parsed.proposed_changes.length > 20 || parsed.needs_split
+      ? `（⚠ ${parsed.proposed_changes.length > 20 ? `拟改造 ${parsed.proposed_changes.length} 个文件，` : ''}建议拆分小子任务分批实施）`
       : '';
   if (oversizedSplitHint) {
-    log(`#${demand.id} 规模护栏提醒：拟改造 ${parsed.proposed_changes.length} 个文件（>20），已提示建议拆分子任务`);
+    log(`#${demand.id} 规模护栏提醒：拟改造 ${parsed.proposed_changes.length} 个文件，已提示建议拆分子任务`);
   }
 
   try {
     await api.submitAnalysis(demand.id, {
       analysis_markdown: oversizedSplitHint && !parsed.markdown.includes('建议拆分')
-        ? `> **⚠ 规模拆分建议**：本需求拟改造 **${parsed.proposed_changes.length}** 个文件（超过单批推荐上限 20 个），建议人工评审时拆分为多个独立子任务分批实施，以降低 QA 打回风险。\n\n${parsed.markdown}`
+        ? `> **⚠ 规模拆分建议**：本需求拟改造 **${parsed.proposed_changes.length}** 个文件，建议人工评审时拆分为多个独立子任务分批实施，以降低 QA 打回风险。\n\n${parsed.markdown}`
         : parsed.markdown,
       estimated_hours: parsed.estimated_hours,
       proposed_changes: parsed.proposed_changes,
+      needs_split: Boolean(parsed.needs_split || parsed.proposed_changes.length > 20),
+      open_questions: parsed.open_questions || [],
       note: `${parsed.note || '自动分析完成，等待批准'}${oversizedSplitHint}`,
       create_document: true
     });

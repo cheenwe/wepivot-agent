@@ -407,6 +407,14 @@ function mergeRepoContract(cfg, contract) {
   if (contract.policy && typeof contract.policy === 'object') {
     out.policy = deepMerge(out.policy || {}, contract.policy);
   }
+  const checklist = Array.isArray(contract.project_checklist)
+    ? contract.project_checklist
+    : Array.isArray(contract.checklist)
+      ? contract.checklist
+      : null;
+  if (checklist) {
+    out.project_checklist = checklist.map((item) => String(item || '').trim()).filter(Boolean);
+  }
   const finalLocalVerify = Array.isArray(cfg.auto_implementation && cfg.auto_implementation.verify_commands)
     ? cfg.auto_implementation.verify_commands.filter(Boolean)
     : [];

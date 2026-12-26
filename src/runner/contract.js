@@ -1,22 +1,28 @@
 // 结构化输出契约校验（Zod）与分析阶段轻量格式修正 Prompt 构造
 'use strict';
 
+const fs = require('fs');
 const { z } = require('zod');
 
 const MAX_TEST_DETAIL = 300;
 const REPAIR_TAIL_CHARS = 1500;
+const RESULT_FILE_REL = '.wepivot/result.json';
 
 const ProposedChangeSchema = z.object({
   file: z.string().trim().min(1, 'file（文件路径）不能为空'),
   action: z.enum(['create', 'modify', 'delete']),
   summary: z.string().trim().min(5, 'summary（改造说明）至少 5 个字符'),
-  risk: z.enum(['low', 'medium', 'high']).optional()
+  risk: z.enum(['low', 'medium', 'high']).optional(),
+  symbols: z.array(z.string().trim().min(1)).max(12).optional(),
+  line_hints: z.string().trim().max(120).optional()
 });
 
 const AnalysisSchema = z.object({
   estimated_hours: z.number().positive('estimated_hours 必须大于 0').max(500, 'estimated_hours 不能超过 500'),
   proposed_changes: z.array(ProposedChangeSchema).min(1, 'proposed_changes 至少包含 1 项'),
-  note: z.string().optional()
+  note: z.string().optional(),
+  needs_split: z.boolean().optional(),
+  open_questions: z.array(z.string().trim().min(2).max(300)).max(6).optional()
 });
 
 const TestResultSchema = z.object({
@@ -173,14 +179,34 @@ function formatZodIssues(issues) {
     .join('\n');
 }
 
-/** 校验分析阶段输出：兼容旧字段 target → file，返回严格校验结果 */
-function validateAnalysisOutput(text) {
+/** 从约定文件（如 .wepivot/result.json）读取结构化 JSON 结果，避免长对话末尾手写转义出错 */
+function readResultFileJson(resultFilePath) {
+  if (!resultFilePath || !fs.existsSync(resultFilePath)) return null;
+  try {
+    const raw = fs.readFileSync(resultFilePath, 'utf8').trim();
+    if (!raw) return null;
+    const res = tryParseJsonRelaxed(raw);
+    if (res.ok && res.value && typeof res.value === 'object') {
+      return { rawJson: raw, parsed: res.value };
+    }
+  } catch (_err) {
+    /* ignore */
+  }
+  return null;
+}
+
+/** 校验分析阶段输出：兼容旧字段 target → file，支持 .wepivot/result.json 文件通道与扩展字段 */
+function validateAnalysisOutput(text, { resultFilePath = '' } = {}) {
   const extracted = extractLastJsonBlock(text);
-  if (!extracted.hasJson || !extracted.parsed) {
+  const fileJson = readResultFileJson(resultFilePath);
+  const effectiveParsed = (fileJson && fileJson.parsed) || (extracted.hasJson ? extracted.parsed : null);
+  const effectiveHasJson = Boolean(fileJson) || extracted.hasJson;
+
+  if (!effectiveHasJson || !effectiveParsed) {
     const issues = [{ path: ['json'], message: extracted.parseError || '缺少合法 JSON 代码块' }];
     return {
       ok: false,
-      hasJson: extracted.hasJson,
+      hasJson: effectiveHasJson,
       markdown: extracted.markdown,
       issues,
       errorSummary: formatZodIssues(issues),
@@ -188,7 +214,17 @@ function validateAnalysisOutput(text) {
     };
   }
 
-  const src = extracted.parsed;
+  const src = effectiveParsed;
+  const rawQuestions = Array.isArray(src.open_questions) ? src.open_questions : [];
+  const normQuestions = rawQuestions
+    .map((q) => {
+      if (typeof q === 'string') return q.trim();
+      if (q && typeof q === 'object' && typeof q.question === 'string') return q.question.trim();
+      return '';
+    })
+    .filter((s) => s.length >= 2)
+    .slice(0, 6);
+
   const normalized = {
     estimated_hours:
       typeof src.estimated_hours === 'string' && src.estimated_hours.trim() !== '' && !Number.isNaN(Number(src.estimated_hours))
@@ -197,15 +233,26 @@ function validateAnalysisOutput(text) {
     proposed_changes: Array.isArray(src.proposed_changes)
       ? src.proposed_changes.map((item) => {
           if (!item || typeof item !== 'object') return item;
+          const syms = Array.isArray(item.symbols)
+            ? item.symbols.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 12)
+            : undefined;
+          const lineHints =
+            typeof item.line_hints === 'string' && item.line_hints.trim()
+              ? item.line_hints.trim().slice(0, 120)
+              : undefined;
           return {
             file: item.file !== undefined ? item.file : item.target,
             action: item.action,
             summary: item.summary,
-            risk: item.risk
+            risk: item.risk,
+            ...(syms && syms.length ? { symbols: syms } : {}),
+            ...(lineHints ? { line_hints: lineHints } : {})
           };
         })
       : src.proposed_changes,
-    note: src.note !== undefined ? String(src.note) : undefined
+    note: src.note !== undefined ? String(src.note) : undefined,
+    needs_split: typeof src.needs_split === 'boolean' ? src.needs_split : undefined,
+    open_questions: normQuestions.length ? normQuestions : undefined
   };
 
   const res = AnalysisSchema.safeParse(normalized);
@@ -225,7 +272,9 @@ function validateAnalysisOutput(text) {
     target: item.file,
     action: item.action,
     summary: item.summary,
-    risk: item.risk || 'low'
+    risk: item.risk || 'low',
+    ...(item.symbols && item.symbols.length ? { symbols: item.symbols } : {}),
+    ...(item.line_hints ? { line_hints: item.line_hints } : {})
   }));
 
   return {
@@ -237,19 +286,25 @@ function validateAnalysisOutput(text) {
     data: {
       estimated_hours: res.data.estimated_hours,
       proposed_changes: changes,
-      note: res.data.note || ''
+      note: res.data.note || '',
+      needs_split: Boolean(res.data.needs_split),
+      open_questions: res.data.open_questions || []
     }
   };
 }
 
-/** 校验实施阶段输出：兼容 status: "pass" 与 passed: true */
-function validateImplementationOutput(text, { fallbackPassedTests = [] } = {}) {
+/** 校验实施阶段输出：兼容 status: "pass" 与 passed: true，支持 .wepivot/result.json 文件通道 */
+function validateImplementationOutput(text, { fallbackPassedTests = [], resultFilePath = '' } = {}) {
   const extracted = extractLastJsonBlock(text);
-  if (!extracted.hasJson || !extracted.parsed) {
+  const fileJson = readResultFileJson(resultFilePath);
+  const effectiveParsed = (fileJson && fileJson.parsed) || (extracted.hasJson ? extracted.parsed : null);
+  const effectiveHasJson = Boolean(fileJson) || extracted.hasJson;
+
+  if (!effectiveHasJson || !effectiveParsed) {
     const issues = [{ path: ['json'], message: extracted.parseError || '缺少合法 JSON 代码块' }];
     return {
       ok: false,
-      hasJson: extracted.hasJson,
+      hasJson: effectiveHasJson,
       markdown: extracted.markdown,
       issues,
       errorSummary: formatZodIssues(issues),
@@ -257,7 +312,7 @@ function validateImplementationOutput(text, { fallbackPassedTests = [] } = {}) {
     };
   }
 
-  const src = extracted.parsed;
+  const src = effectiveParsed;
   const rawTests = Array.isArray(src.tests) ? src.tests : [];
   const candidateTests = [];
   const skippedTests = [];
@@ -454,9 +509,11 @@ ${tail}
 }
 
 module.exports = {
+  RESULT_FILE_REL,
   AnalysisSchema,
   ImplementationSchema,
   tryParseJsonRelaxed,
+  readResultFileJson,
   extractLastJsonBlock,
   formatZodIssues,
   validateAnalysisOutput,
