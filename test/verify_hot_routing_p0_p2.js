@@ -182,12 +182,145 @@ async function main() {
     assert.strictEqual(ackPayload.effective_roles.analyst.cli, 'agy');
     assert(!JSON.stringify(ackPayload).includes('tok_hot_secret_never_ack'), 'ack must never leak local token');
     assert(!JSON.stringify(ackPayload).includes('local_secret_'), 'ack must never leak role token');
+    assert(Array.isArray(ackPayload.installed_clis), 'ack should report installed_clis array');
+    assert(Array.isArray(ackPayload.quota_pauses), 'ack should report quota_pauses array');
   } finally {
     WepivotApi.prototype.getRuntimeConfig = origGetRc;
     WepivotApi.prototype.ackRuntimeConfig = origAckRc;
     if (origHome === undefined) delete process.env.WEPIVOT_HOME;
     else process.env.WEPIVOT_HOME = origHome;
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  // 7. Strict Cursor workspace isolation (never falls back to default_profile)
+  const { resolveWorkspaceProfileStrict } = require('../src/config/loader');
+  const rawMock = {
+    default_profile: 'proj-a',
+    profiles: {
+      'proj-a': { project_uuid: 'uuid-a', workspace: '/tmp/ws-a' },
+      'proj-b': { project_uuid: 'uuid-b', workspace: '/tmp/ws-b' }
+    }
+  };
+  assert.strictEqual(resolveWorkspaceProfileStrict(rawMock, '/tmp/unrelated-project'), '', 'unmanaged dir must return empty');
+  assert.strictEqual(resolveWorkspaceProfileStrict(rawMock, '/tmp/ws-a'), 'proj-a');
+  assert.strictEqual(resolveWorkspaceProfileStrict(rawMock, '/tmp/ws-a/sub/dir'), 'proj-a');
+  assert.strictEqual(resolveWorkspaceProfileStrict(rawMock, '/tmp/ws-b'), 'proj-b');
+
+  // 8. MCP standby mode (both WEPIVOT_DISABLE_MCP=1 and unmanaged workspace) returns tools: [] without network calls
+  const { execFileSync } = require('child_process');
+  const binJs = path.join(__dirname, '..', 'bin', 'wepivot.js');
+  const runMcpProbe = (envExtra, cwd) => {
+    const input = [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'cursor' } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
+    ].join('\n') + '\n';
+    const out = execFileSync(process.execPath, [binJs, 'mcp'], {
+      cwd,
+      input,
+      encoding: 'utf8',
+      env: { ...process.env, ...envExtra }
+    });
+    return out.trim().split('\n').map((l) => JSON.parse(l));
+  };
+  const mcpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wepivot-mcp-iso-'));
+  const unrelatedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wepivot-unrelated-'));
+  try {
+    const disabledResp = runMcpProbe({ WEPIVOT_HOME: mcpHome, WEPIVOT_DISABLE_MCP: '1' }, unrelatedDir);
+    assert.strictEqual(disabledResp[1].result.tools.length, 0, 'headless disabled MCP must expose 0 tools');
+    assert(disabledResp[0].result.instructions.includes('禁用嵌套'), 'should explain headless disable');
+
+    const standbyResp = runMcpProbe({ WEPIVOT_HOME: mcpHome }, unrelatedDir);
+    assert.strictEqual(standbyResp[1].result.tools.length, 0, 'unmanaged workspace MCP must expose 0 tools');
+    assert(standbyResp[0].result.instructions.includes('静默隔离'), 'should explain standby isolation');
+  } finally {
+    fs.rmSync(mcpHome, { recursive: true, force: true });
+    fs.rmSync(unrelatedDir, { recursive: true, force: true });
+  }
+
+  // 9. Cross-machine git worktree sync: Machine B fetches origin/feat/wepivot-777 pushed by Machine A
+  const { createWorktreeSandbox } = require('../src/runner/worktree');
+  const gitTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wepivot-xmachine-'));
+  const origHomeGit = process.env.WEPIVOT_HOME;
+  try {
+    process.env.WEPIVOT_HOME = path.join(gitTmp, 'home');
+    const bare = path.join(gitTmp, 'remote.git');
+    const machineA = path.join(gitTmp, 'machine-a');
+    const machineB = path.join(gitTmp, 'machine-b');
+    execFileSync('git', ['init', '--bare', bare]);
+    execFileSync('git', ['clone', bare, machineA]);
+    execFileSync('git', ['config', 'user.email', 'a@test.local'], { cwd: machineA });
+    execFileSync('git', ['config', 'user.name', 'MachineA'], { cwd: machineA });
+    fs.writeFileSync(path.join(machineA, 'hello.txt'), 'v1\n');
+    execFileSync('git', ['add', '.'], { cwd: machineA });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: machineA });
+    execFileSync('git', ['push', '-u', 'origin', 'HEAD:main'], { cwd: machineA });
+
+    execFileSync('git', ['clone', bare, machineB]);
+    execFileSync('git', ['config', 'user.email', 'b@test.local'], { cwd: machineB });
+    execFileSync('git', ['config', 'user.name', 'MachineB'], { cwd: machineB });
+
+    // Machine A creates and pushes feat/wepivot-777
+    execFileSync('git', ['checkout', '-b', 'feat/wepivot-777'], { cwd: machineA });
+    fs.writeFileSync(path.join(machineA, 'from-a.txt'), 'coded on machine A\n');
+    execFileSync('git', ['add', '.'], { cwd: machineA });
+    execFileSync('git', ['commit', '-m', 'feat: from machine A'], { cwd: machineA });
+    execFileSync('git', ['push', 'origin', 'feat/wepivot-777'], { cwd: machineA });
+
+    // Machine B opens worktree sandbox for demand 777 without having the local branch yet
+    const wt = createWorktreeSandbox({
+      profile: 'machine-b-prof',
+      demandId: 777,
+      workspace: machineB,
+      preserveExistingBranch: true,
+      log: () => {}
+    });
+    assert.strictEqual(wt.enabled, true);
+    assert(fs.existsSync(path.join(wt.sandboxDir, 'from-a.txt')), 'Machine B must fetch Machine A commit from origin');
+    wt.cleanup();
+  } finally {
+    if (origHomeGit === undefined) delete process.env.WEPIVOT_HOME;
+    else process.env.WEPIVOT_HOME = origHomeGit;
+    fs.rmSync(gitTmp, { recursive: true, force: true });
+  }
+
+  // 10. buildExecutionChain skips unavailable CLI binary when an available fallback exists
+  const nodeChain = buildExecutionChain({
+    cfg: {
+      pipeline_roles: {
+        coder: {
+          enabled: true,
+          command: '/nonexistent/path/missing-cli-xyz --flag',
+          fallback_clis: []
+        }
+      }
+    },
+    stage: 'implementation',
+    role: 'coder',
+    command: '/nonexistent/path/missing-cli-xyz --flag'
+  });
+  // When only 1 step exists, it keeps it
+  assert.strictEqual(nodeChain.length, 1);
+
+  const availCfg = {
+    pipeline_roles: {
+      coder: {
+        enabled: true,
+        command: '/nonexistent/path/missing-cli-xyz --flag',
+        fallback_clis: ['agy']
+      }
+    }
+  };
+  const { isCliCommandAvailable } = require('../src/runner/model_router');
+  assert.strictEqual(isCliCommandAvailable('/nonexistent/path/missing-cli-xyz'), false);
+  assert.strictEqual(isCliCommandAvailable(process.execPath), true);
+  if (isCliCommandAvailable('agy')) {
+    const filteredChain = buildExecutionChain({
+      cfg: availCfg,
+      stage: 'implementation',
+      role: 'coder',
+      command: availCfg.pipeline_roles.coder.command
+    });
+    assert.strictEqual(filteredChain[0].cli, 'agy', 'unavailable primary CLI should be skipped in favor of installed agy');
   }
 
   console.log('verify_hot_routing_p0_p2: ALL PASSED');

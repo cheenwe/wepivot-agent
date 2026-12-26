@@ -4,8 +4,72 @@
 // 3. 遇到 MODEL_API_ERROR / CLI_TIMEOUT / 429 限流时自动沿 fallback_models 链路无感切换模型重试
 'use strict';
 
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
+
+const cliAvailabilityCache = new Map();
+const CLI_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function extractFirstToken(cmd) {
+  const s = String(cmd || '').trim();
+  if (!s) return '';
+  if (s.startsWith('"') || s.startsWith("'")) {
+    const q = s[0];
+    const end = s.indexOf(q, 1);
+    return end > 0 ? s.slice(1, end) : s.slice(1);
+  }
+  return s.split(/\s+/)[0];
+}
+
+function isExecutableFile(filePath) {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return fs.statSync(filePath).isFile();
+  } catch (_err) {
+    return false;
+  }
+}
+
+function isCliCommandAvailable(command, { useCache = true } = {}) {
+  const bin = extractFirstToken(command);
+  if (!bin) return false;
+  const now = Date.now();
+  if (useCache) {
+    const cached = cliAvailabilityCache.get(bin);
+    if (cached && now - cached.at < CLI_CACHE_TTL_MS) return cached.ok;
+  }
+  let ok = false;
+  if (path.isAbsolute(bin) || bin.includes('/')) {
+    ok = isExecutableFile(bin);
+  } else {
+    const dirs = [
+      ...(process.env.PATH || '').split(path.delimiter),
+      '/usr/local/bin',
+      '/opt/homebrew/bin',
+      path.join(os.homedir(), '.local/bin'),
+      path.join(os.homedir(), '.npm-global/bin')
+    ].filter(Boolean);
+    for (const dir of dirs) {
+      if (isExecutableFile(path.join(dir, bin))) {
+        ok = true;
+        break;
+      }
+    }
+  }
+  if (useCache) cliAvailabilityCache.set(bin, { ok, at: now });
+  return ok;
+}
+
+function detectInstalledClis({ useCache = true } = {}) {
+  const installed = [];
+  for (const [key, preset] of Object.entries(CLI_PRESETS)) {
+    if (isCliCommandAvailable(preset.defaultBin, { useCache })) {
+      installed.push(key);
+    }
+  }
+  return installed;
+}
 
 const CLI_PRESETS = {
   dsh: {
@@ -215,13 +279,22 @@ function buildExecutionChain({
     }
   }
 
-  return chain;
+  // 多机混装环境：优先过滤掉本机未安装的 CLI（若全部不可用如测试桩命令，则保留原链避免破坏测试）
+  let finalChain = chain;
+  if (chain.length > 1) {
+    const available = chain.filter((step) => isCliCommandAvailable(step.command));
+    if (available.length > 0) finalChain = available;
+  }
+
+  return finalChain;
 }
 
 module.exports = {
   CLI_PRESETS,
   normalizeCliKey,
   resolveCliPresetCommand,
+  isCliCommandAvailable,
+  detectInstalledClis,
   normalizeModelList,
   assessComplexity,
   buildModelChain,

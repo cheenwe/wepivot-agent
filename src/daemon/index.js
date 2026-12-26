@@ -17,7 +17,8 @@ const { ensureRules } = require('../rules');
 const { analyzeDemand, killAgentProcesses } = require('../auto');
 const { implementDemand } = require('../runner/implementer');
 const { runRoleStage } = require('../runner/stage_runner');
-const { cancelRunProcess, clearQuotaPause } = require('../runner/executor');
+const { cancelRunProcess, clearQuotaPause, getActiveQuotaPauses, onQuotaPauseChange } = require('../runner/executor');
+const { detectInstalledClis } = require('../runner/model_router');
 const { pruneOrphanWorktrees } = require('../runner/worktree');
 const { sendAlert } = require('../alerts');
 const { FairConcurrencyGate, getNodeId, generateRunId, ensureRuntimeDirs } = require('./scheduler');
@@ -175,9 +176,31 @@ function createProfileWorker(cfg, gate) {
     return out;
   };
 
+  let quotaAckTimer = null;
+  const sendRuntimeAck = (version = '') => {
+    void api
+      .ackRuntimeConfig({
+        node_id: getNodeId(),
+        project_uuid: cfg.project_uuid || '',
+        config_version: version || cfg._remote_config_version || '',
+        installed_clis: detectInstalledClis(),
+        quota_pauses: getActiveQuotaPauses(),
+        effective_roles: summarizeEffectiveRoles(cfg)
+      })
+      .catch(() => {});
+  };
+  onQuotaPauseChange(() => {
+    if (quotaAckTimer) return;
+    quotaAckTimer = setTimeout(() => {
+      quotaAckTimer = null;
+      sendRuntimeAck();
+    }, 300);
+    if (typeof quotaAckTimer.unref === 'function') quotaAckTimer.unref();
+  });
+
   const syncRemoteConfig = async (reason = 'sync') => {
     try {
-      const data = await api.getRuntimeConfig(cfg.project_uuid || '');
+      const data = await api.getRuntimeConfig(cfg.project_uuid || '', getNodeId());
       if (!data || typeof data !== 'object') return { ok: false, skipped: true };
       lastRemoteRuntimeData = data;
       const res = applyRemoteRuntimeConfig(cfg, data);
@@ -214,14 +237,7 @@ function createProfileWorker(cfg, gate) {
       } else if (res.changed && reason !== 'sync') {
         log(`[config] 已同步远端运行策略（来源=${reason}，版本=${res.version || '-'}）`);
       }
-      void api
-        .ackRuntimeConfig({
-          node_id: getNodeId(),
-          project_uuid: cfg.project_uuid || '',
-          config_version: res.version || '',
-          effective_roles: summarizeEffectiveRoles(cfg)
-        })
-        .catch(() => {});
+      sendRuntimeAck(res.version);
       return { ok: true, ...res };
     } catch (err) {
       // 兼容旧版服务端（尚未上线 /runtime_config）或临时网络波动
@@ -771,6 +787,11 @@ function createProfileWorker(cfg, gate) {
     if (!demandId) return;
     const evName = String((payload && payload.event) || '');
     log(`[sse] 收到 task_dispatch：#${demandId}（${evName || payload.ai_stage || '-'}）`);
+    // 多机同项目并发防惊群抖动（0~600ms）
+    if (process.env.WEPIVOT_NO_JITTER !== '1' && process.env.NODE_ENV !== 'test') {
+      const jitterMs = Math.floor(Math.random() * 600);
+      if (jitterMs > 0) await sleep(jitterMs);
+    }
     try {
       // 自动批准后的回流拒绝计入误判率（同一需求只记一次）
       if (['demand.qa_rejected', 'demand.review_rejected', 'demand.ci_failed'].includes(evName)) {
@@ -1264,10 +1285,12 @@ async function runDaemons(configs) {
           const killed = cancelRunProcess(rid);
           groupLog(`[sse] 收到 run_cancel：${rid || '-'}（${killed ? '已发送 SIGTERM 终止进程组' : '本机无该活跃进程'}）`);
         } else if (eventName === 'config_updated') {
+          const targetNode = payload && payload.node_id;
+          if (targetNode && targetNode !== nodeId) return;
           const targetProject = payload && payload.project_uuid;
           const targets = targetProject ? routeWorkersForProject(targetProject) : groupWorkers;
           groupLog(
-            `[sse] 收到 config_updated（reason=${(payload && payload.reason) || '-'}，project=${targetProject || 'all'}），正在热拉取配置…`
+            `[sse] 收到 config_updated（reason=${(payload && payload.reason) || '-'}，node=${targetNode || 'all'}，project=${targetProject || 'all'}），正在热拉取配置…`
           );
           for (const w of targets) {
             void w.syncRemoteConfig('sse');

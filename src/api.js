@@ -75,9 +75,12 @@ class WepivotApi {
   }
 
   // ---- 热配置（免重启拉取后台岗位 CLI 路由与项目 AI 策略）----
-  getRuntimeConfig(projectUuid = '') {
+  getRuntimeConfig(projectUuid = '', nodeId = '') {
+    const query = {};
+    if (projectUuid) query.project_uuid = projectUuid;
+    if (nodeId) query.node_id = nodeId;
     return this.request('GET', '/runtime_config', {
-      query: projectUuid ? { project_uuid: projectUuid } : {},
+      query,
       timeout: 15000
     });
   }

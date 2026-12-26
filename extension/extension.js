@@ -1526,12 +1526,44 @@ function activate(context) {
   register('wepivot.openDetail', showDetail);
   register('wepivot.showAlerts', commandShowAlerts);
 
-  // 每 20 秒增量读取一次提醒，出问题（实施失败、鉴权失效、轮询中断等）能主动弹出来
-  const alertTimer = setInterval(() => {
+  // 仅在当前窗口已绑定 WePivot 项目时才启动后台轮询与弹窗提醒，避免干扰无关项目
+  let alertTimer = null;
+  let treeTimer = null;
+  let pollingActive = false;
+
+  const ensurePollingStarted = () => {
+    const active = resolveProfile();
+    if (!active) {
+      if (statusItem) {
+        statusItem.text = '$(circle-slash) WePivot: 未绑定';
+        statusItem.tooltip = '当前项目未接入 WePivot，已进入静默隔离模式（点击可绑定）';
+      }
+      return false;
+    }
+    if (pollingActive) return true;
+    pollingActive = true;
+
+    alertTimer = setInterval(() => {
+      pollAlerts(context).catch(() => {});
+    }, 20000);
+    context.subscriptions.push({ dispose: () => alertTimer && clearInterval(alertTimer) });
     pollAlerts(context).catch(() => {});
-  }, 20000);
-  context.subscriptions.push({ dispose: () => clearInterval(alertTimer) });
-  pollAlerts(context).catch(() => {});
+
+    refreshStatus();
+    timer = setInterval(refreshStatus, 15000);
+    context.subscriptions.push({ dispose: () => timer && clearInterval(timer) });
+
+    setTimeout(() => tasksProvider.refresh(), 600);
+    treeTimer = setInterval(() => {
+      if (tasksProviderRef) tasksProviderRef.refresh();
+      refreshStatus().catch(() => {});
+    }, 45000);
+    context.subscriptions.push({ dispose: () => treeTimer && clearInterval(treeTimer) });
+
+    const autoStart = vscode.workspace.getConfiguration('wepivot').get('autoStart');
+    if (autoStart) startMonitor(active);
+    return true;
+  };
 
   register('wepivot.openTaskCard', async (node) => {
     if (!node || !node.card) {
@@ -1551,6 +1583,7 @@ function activate(context) {
   register('wepivot.useProfile', async (profileName) => {
     if (!profileName) return;
     const mcpFile = await bindProfileToWindow(profileName);
+    ensurePollingStarted();
     await startMonitor(profileName);
     tasksProvider.refresh();
     connectionsProvider.refresh();
@@ -1563,6 +1596,7 @@ function activate(context) {
   register('wepivot.startMonitor', async () => {
     const profile = resolveProfile();
     if (!profile) return commandSetup();
+    ensurePollingStarted();
     await startMonitor(profile);
     await refreshStatus();
     vscode.window.showInformationMessage(`[${profile}] 监控已启动`);
@@ -1582,29 +1616,17 @@ function activate(context) {
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(async (event) => {
       if (event.affectsConfiguration('wepivot.profile') || event.affectsConfiguration('wepivot.coreDir')) {
-        await refreshStatus();
-        const profile = resolveProfile();
-        const autoStart = vscode.workspace.getConfiguration('wepivot').get('autoStart');
-        if (profile && autoStart) await startMonitor(profile);
+        if (ensurePollingStarted()) {
+          await refreshStatus();
+          const profile = resolveProfile();
+          const autoStart = vscode.workspace.getConfiguration('wepivot').get('autoStart');
+          if (profile && autoStart) await startMonitor(profile);
+        }
       }
     })
   );
 
-  refreshStatus();
-  timer = setInterval(refreshStatus, 15000);
-  context.subscriptions.push({ dispose: () => timer && clearInterval(timer) });
-
-  setTimeout(() => tasksProvider.refresh(), 600);
-  // 定时刷新任务树与状态栏，保证插件显示与平台任务列表同步
-  const treeTimer = setInterval(() => {
-    if (tasksProviderRef) tasksProviderRef.refresh();
-    refreshStatus().catch(() => {});
-  }, 45000);
-  context.subscriptions.push({ dispose: () => clearInterval(treeTimer) });
-
-  const profile = resolveProfile();
-  const autoStart = vscode.workspace.getConfiguration('wepivot').get('autoStart');
-  if (profile && autoStart) startMonitor(profile);
+  ensurePollingStarted();
 }
 
 function deactivate() {

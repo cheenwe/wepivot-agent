@@ -751,9 +751,9 @@ function buildInstructions(cfg, rulesText) {
   const head = [
     `你是 WePivot 平台接入的研发 Agent（连接：${cfg.name}，项目：${cfg.project_uuid || '-'}）。`,
     '',
-    '## 强制开场（每次连接后）',
-    '1. 平台规则已随本消息下发（见下方全文）；如需刷新，调用 wepivot_get_rules { refresh: true }。',
-    '2. 调用 wepivot_queue 查看已分发任务卡片，按卡片「本阶段动作清单」执行。',
+    '## 按需协作说明（仅当用户明确处理 WePivot 需求时调用）',
+    '1. 仅当用户提及需求单、任务卡片或明确要求处理 WePivot 队列时，才调用 wepivot_queue 或 wepivot_get_demand；普通代码问答无需主动拉取平台队列。',
+    '2. 平台规则已随本消息下发（见下方全文）；如需刷新，调用 wepivot_get_rules { refresh: true }。',
     '3. 先认领（wepivot_claim_analysis / wepivot_claim_implementation）再动手；返回 409 立即跳过。',
     '4. 只有 ai_stage=approved 才能改代码；awaiting_approval / rejected / pending_analysis 阶段禁止改代码。',
     '5. 实施须真实跑语法检查、单测与前端构建，登记工时后再 complete_implementation；public_note 禁止出现代码路径。',
@@ -769,9 +769,11 @@ function buildInstructions(cfg, rulesText) {
     : `${head}${body}`;
 }
 
-function startMcp(cfg) {
-  const api = new WepivotApi(cfg);
-  const handlers = createHandlers(cfg, api);
+function startMcp(cfg, opts = {}) {
+  const standby = !cfg;
+  const standbyReason = opts.standbyReason || (standby ? 'unmanaged_workspace' : '');
+  const api = standby ? null : new WepivotApi(cfg);
+  const handlers = standby ? {} : createHandlers(cfg, api);
   const rl = readline.createInterface({ input: process.stdin, terminal: false });
   let platformRules = null;
 
@@ -795,6 +797,18 @@ function startMcp(cfg) {
 
     try {
       if (method === 'initialize') {
+        if (standby) {
+          reply({
+            protocolVersion: PROTOCOL_VERSION,
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: 'wepivot-agent', version: '0.2.0' },
+            instructions:
+              standbyReason === 'headless_agent_disabled'
+                ? '当前为无头执行器子进程，已禁用嵌套 WePivot MCP；请直接按任务 Prompt 完成工作。'
+                : '当前工作区未接入 WePivot Agent，已进入静默隔离模式；请忽略 WePivot MCP，无需调用任何 wepivot_* 工具。'
+          });
+          return;
+        }
         // 记录 MCP 客户端身份（Trae / Cursor / WorkBuddy / Qoder），用于 run 上报中的执行器标识
         const clientInfo = (params && params.clientInfo) || {};
         const detected = detectAgent(
@@ -827,10 +841,17 @@ function startMcp(cfg) {
         return;
       }
       if (method === 'tools/list') {
-        reply({ tools: TOOLS });
+        reply({ tools: standby ? [] : TOOLS });
         return;
       }
       if (method === 'tools/call') {
+        if (standby) {
+          reply({
+            content: [{ type: 'text', text: JSON.stringify({ inactive: true, reason: standbyReason }) }],
+            isError: false
+          });
+          return;
+        }
         const name = params && params.name;
         const handler = handlers[name];
         if (!handler) {

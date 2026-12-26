@@ -408,12 +408,38 @@ function createWorktreeSandbox({
 
   const reusedRepos = [];
   const copiedSummaries = [];
+  const syncRemoteBranchIfExists = (repoDir) => {
+    try {
+      const remotes = runGit(repoDir, ['remote']);
+      if (!remotes.split(/\r?\n/).map((s) => s.trim()).includes('origin')) return false;
+      try {
+        runGit(repoDir, ['fetch', '--no-tags', 'origin', branch], { timeout: 15000 });
+      } catch (_fetchErr) {
+        /* 远端尚无该分支或离线时忽略 */
+      }
+      runGit(repoDir, ['show-ref', '--verify', '--quiet', `refs/remotes/origin/${branch}`]);
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  };
   const attachRepoWorktree = (repoDir, wtDir, relLabel = '') => {
     runGit(repoDir, ['worktree', 'prune']);
-    // 关键修复：二轮完善时若 feat/wepivot-<id> 已存在，直接检出原分支保留一轮未合并提交，绝不用 -B 覆盖！
+    const hasRemoteBranch = preserveExistingBranch ? syncRemoteBranchIfExists(repoDir) : false;
+    // 关键修复：二轮完善或跨机协作时优先复用本地/远端 feat/wepivot-<id>，绝不用 -B 覆盖！
     if (preserveExistingBranch && branchExists(repoDir, branch)) {
       runGit(repoDir, ['worktree', 'add', wtDir, branch]);
+      if (hasRemoteBranch) {
+        try {
+          runGit(wtDir, ['merge', '--ff-only', `origin/${branch}`], { timeout: 15000 });
+        } catch (_mergeErr) {
+          /* 分叉时保留本地分支，由后续流程处理 */
+        }
+      }
       reusedRepos.push(relLabel || path.basename(wtDir));
+    } else if (preserveExistingBranch && hasRemoteBranch) {
+      runGit(repoDir, ['worktree', 'add', '-b', branch, wtDir, `origin/${branch}`]);
+      reusedRepos.push(`${relLabel || path.basename(wtDir)}(origin)`);
     } else {
       const baseRef = resolveBaseRef(repoDir, baseBranch);
       runGit(repoDir, ['worktree', 'add', '-b', branch, wtDir, baseRef]);

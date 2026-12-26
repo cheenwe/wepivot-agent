@@ -445,6 +445,34 @@ function readWorkspaceProfile(workspaceDir) {
   return '';
 }
 
+function resolveWorkspaceProfileStrict(raw, workspaceDir) {
+  const dir = workspaceDir ? path.resolve(expandHome(workspaceDir)) : path.resolve(process.cwd());
+  const profiles = (raw && raw.profiles) || {};
+  const explicit = readWorkspaceProfile(dir);
+  if (explicit && profiles[explicit]) return explicit;
+  const contract = loadRepoContract(dir);
+  if (contract && contract.project_uuid) {
+    for (const [name, item] of Object.entries(profiles)) {
+      if (item.project_uuid && item.project_uuid === contract.project_uuid) return name;
+    }
+  }
+  // 匹配工作区目录本身或其子目录（严禁兜底到 default_profile）
+  let best = '';
+  let bestLen = 0;
+  for (const [name, item] of Object.entries(profiles)) {
+    const ws = item.workspace || (item.auto_implementation && item.auto_implementation.workspace) || (item.auto_analysis && item.auto_analysis.workspace) || '';
+    if (!ws) continue;
+    const resolved = path.resolve(expandHome(ws));
+    if (dir === resolved || dir.startsWith(`${resolved}${path.sep}`)) {
+      if (resolved.length > bestLen) {
+        best = name;
+        bestLen = resolved.length;
+      }
+    }
+  }
+  return best;
+}
+
 function resolveProfileName(raw, { profile, workspace } = {}) {
   const explicit = profile || process.env.WEPIVOT_PROFILE || readWorkspaceProfile(workspace);
   if (explicit && raw.profiles[explicit]) return explicit;
@@ -817,6 +845,7 @@ module.exports = {
   removeProfile,
   bindWorkspace,
   readWorkspaceProfile,
+  resolveWorkspaceProfileStrict,
   listProfiles,
   requireConfig,
   readJson,

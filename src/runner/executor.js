@@ -536,6 +536,7 @@ function buildRuntimeEnv(cfg, { demandId, promptFile, logFile, overrideModel, ru
     WEPIVOT_LOG_FILE: logFile || '',
     WEPIVOT_DOMAIN: cfg.domain || '',
     WEPIVOT_RUN_ID: runId || '',
+    WEPIVOT_DISABLE_MCP: '1',
     WEPIVOT_AGENT: (agent && agent.agent) || 'unknown',
     WEPIVOT_AGENT_LABEL: (agent && agent.agent_label) || '',
     ...(overrideModel ? { WEPIVOT_OVERRIDE_MODEL: String(overrideModel) } : {})
@@ -1000,6 +1001,23 @@ function retryDelayMs(attempt, category) {
 // 共享 Provider 余额/配额暂停表（防止 dsh 等账户余额耗尽时逐条把所有需求打进 handed_to_human）
 const PROVIDER_QUOTA_PAUSE_MS = 30 * 60 * 1000;
 const providerQuotaPauses = new Map();
+const quotaPauseListeners = new Set();
+
+function onQuotaPauseChange(listener) {
+  if (typeof listener !== 'function') return () => {};
+  quotaPauseListeners.add(listener);
+  return () => quotaPauseListeners.delete(listener);
+}
+
+function emitQuotaPauseChange() {
+  for (const fn of quotaPauseListeners) {
+    try {
+      fn();
+    } catch (_err) {
+      /* ignore */
+    }
+  }
+}
 
 function commandProviderKey(command) {
   const tokens = unwrapLegacyAgyTokens(splitCommandArgs(command));
@@ -1012,6 +1030,16 @@ function commandProviderKey(command) {
   return baseBin;
 }
 
+function inferCliFromProviderKey(key) {
+  const k = String(key || '').toLowerCase();
+  if (k.startsWith('dsh')) return 'dsh';
+  if (k.startsWith('cursor-agent') || k === 'cursor') return 'cursor-agent';
+  if (k.startsWith('agy') || k.includes('antigravity')) return 'agy';
+  if (k.startsWith('claude')) return 'claude';
+  if (k.startsWith('codex')) return 'codex';
+  return k.split(':')[0] || '';
+}
+
 function setQuotaPause(command, reason = '', durationMs = PROVIDER_QUOTA_PAUSE_MS) {
   const key = commandProviderKey(command);
   const now = Date.now();
@@ -1019,11 +1047,13 @@ function setQuotaPause(command, reason = '', durationMs = PROVIDER_QUOTA_PAUSE_M
   const isNewOrExpired = !existing || existing.until <= now;
   const entry = {
     key,
+    cli: inferCliFromProviderKey(key),
     until: now + Math.max(Number(durationMs) || PROVIDER_QUOTA_PAUSE_MS, 60 * 1000),
     reason: String(reason || 'ACCOUNT_QUOTA').slice(0, 240),
     at: new Date(now).toISOString()
   };
   providerQuotaPauses.set(key, entry);
+  emitQuotaPauseChange();
   return { ...entry, shouldAlert: isNewOrExpired };
 }
 
@@ -1033,17 +1063,38 @@ function getQuotaPause(command) {
   if (!entry) return null;
   if (Date.now() >= entry.until) {
     providerQuotaPauses.delete(key);
+    emitQuotaPauseChange();
     return null;
   }
   return entry;
 }
 
+function getActiveQuotaPauses() {
+  const now = Date.now();
+  const out = [];
+  for (const [key, entry] of providerQuotaPauses.entries()) {
+    if (!entry || entry.until <= now) {
+      providerQuotaPauses.delete(key);
+      continue;
+    }
+    out.push({
+      key,
+      cli: entry.cli || inferCliFromProviderKey(key),
+      reason: String(entry.reason || '').slice(0, 200),
+      until: new Date(entry.until).toISOString()
+    });
+  }
+  return out;
+}
+
 function clearQuotaPause(command) {
+  const prevSize = providerQuotaPauses.size;
   if (!command) {
     providerQuotaPauses.clear();
-    return;
+  } else {
+    providerQuotaPauses.delete(commandProviderKey(command));
   }
-  providerQuotaPauses.delete(commandProviderKey(command));
+  if (providerQuotaPauses.size !== prevSize) emitQuotaPauseChange();
 }
 
 module.exports = {
@@ -1067,6 +1118,8 @@ module.exports = {
   commandProviderKey,
   setQuotaPause,
   getQuotaPause,
+  getActiveQuotaPauses,
+  onQuotaPauseChange,
   clearQuotaPause,
   PROVIDER_QUOTA_PAUSE_MS,
   RETRY_BACKOFF_MINUTES,

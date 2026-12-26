@@ -996,8 +996,25 @@ async function cmdDownload(flags) {  const cfg = requireConfig(loadCfg(flags));
 }
 
 function cmdMcp(flags) {
-  const cfg = requireConfig(loadCfg(flags));
   const { startMcp } = require('./mcp');
+  const { loadRaw, loadConfig, resolveWorkspaceProfileStrict } = require('./config/loader');
+  // 后台无头 CLI（如 cursor-agent / claude）执行时禁止拉起嵌套 MCP，避免提示词冲突
+  if (process.env.WEPIVOT_DISABLE_MCP === '1' || process.env.WEPIVOT_RUN_ID) {
+    startMcp(null, { standbyReason: 'headless_agent_disabled' });
+    return;
+  }
+  if (flags.profile || process.env.WEPIVOT_PROFILE) {
+    const cfg = requireConfig(loadCfg(flags));
+    startMcp(cfg);
+    return;
+  }
+  const wsDir = flags.project || process.cwd();
+  const matched = resolveWorkspaceProfileStrict(loadRaw(), wsDir);
+  if (!matched) {
+    startMcp(null, { standbyReason: 'unmanaged_workspace', cwd: wsDir });
+    return;
+  }
+  const cfg = requireConfig(loadConfig({ profile: matched, workspace: wsDir }));
   startMcp(cfg);
 }
 
