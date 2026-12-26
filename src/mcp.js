@@ -137,12 +137,12 @@ const TOOLS = [
   },
   {
     name: 'wepivot_work_logs',
-    description: '登记研发工时（实际/计划），汇总到成员工时',
+    description: '登记研发工时（实际/计划），汇总到成员工时。工时须为不少于 1 的正整数小时（禁止小数）；单人单条/单日上限 16 小时（超限平台自动换替代 Agent 分流）；与 complete_implementation.actual_hours 二选一禁止重复记账；多轮实施仅报本轮增量',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: ['integer', 'string'] },
-        hours: { type: 'number' },
+        hours: { type: 'integer', minimum: 1, description: '正整数小时（最少 1 小时，禁止小数；实际工时单人单条/单日上限 16）' },
         log_type: { type: 'string', enum: ['actual', 'planned'] },
         tags: { type: 'array', items: { type: 'string' } },
         progress: { type: 'string' }
@@ -152,14 +152,14 @@ const TOOLS = [
   },
   {
     name: 'wepivot_complete_implementation',
-    description: '回传实施结果（默认推进至 verifying）。public_note 会展示给客户，禁止代码路径/表结构/密钥',
+    description: '回传实施结果（默认推进至 verifying）。public_note 会展示给客户，禁止代码路径/表结构/密钥。若已通过 wepivot_work_logs 登记过本轮工时，切勿再传 actual_hours（两者二选一）；actual_hours 须为不少于 1 的正整数小时（上限 16）',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: ['integer', 'string'] },
         implementation_summary: { type: 'string' },
         public_note: { type: 'string' },
-        actual_hours: { type: 'number' },
+        actual_hours: { type: 'integer', minimum: 1, maximum: 16 },
         artifacts: { type: 'object' }
       },
       required: ['id', 'implementation_summary', 'public_note']
@@ -535,7 +535,10 @@ function createHandlers(cfg, api) {
         proposed_changes: asArray(args.proposed_changes),
         agent_name: agentDisplayName()
       };
-      if (args.estimated_hours !== undefined) payload.estimated_hours = args.estimated_hours;
+      if (args.estimated_hours !== undefined) {
+        const est = Number(args.estimated_hours);
+        payload.estimated_hours = Number.isFinite(est) && est > 0 ? Math.max(1, Math.ceil(est)) : args.estimated_hours;
+      }
       if (args.create_document !== undefined) payload.create_document = args.create_document;
       if (args.document_folder_name) payload.document_folder_name = args.document_folder_name;
       const res = await api.submitAnalysis(args.id, payload);
@@ -543,8 +546,11 @@ function createHandlers(cfg, api) {
       return res;
     },
 
-    wepivot_estimate: async (args) =>
-      api.estimate(args.id, { estimated_hours: args.estimated_hours, note: args.note }),
+    wepivot_estimate: async (args) => {
+      const est = Number(args.estimated_hours);
+      const norm = Number.isFinite(est) && est > 0 ? Math.max(1, Math.ceil(est)) : args.estimated_hours;
+      return api.estimate(args.id, { estimated_hours: norm, note: args.note });
+    },
 
     wepivot_claim_implementation: async (args) => {
       const res = await api.claimImplementation(args.id, { agent_name: agentDisplayName(), agent: mcpClient.agent });
@@ -552,13 +558,19 @@ function createHandlers(cfg, api) {
       return res;
     },
 
-    wepivot_work_logs: async (args) =>
-      api.workLogs(args.id, {
-        hours: args.hours,
-        log_type: args.log_type || 'actual',
+    wepivot_work_logs: async (args) => {
+      const raw = Number(args.hours);
+      const logType = args.log_type || 'actual';
+      const norm = Number.isFinite(raw) && raw > 0
+        ? (logType === 'actual' ? Math.min(16, Math.max(1, Math.ceil(raw))) : Math.max(1, Math.ceil(raw)))
+        : args.hours;
+      return api.workLogs(args.id, {
+        hours: norm,
+        log_type: logType,
         tags: asArray(args.tags),
         progress: args.progress || ''
-      }),
+      });
+    },
 
     wepivot_complete_implementation: async (args) => {
       const payload = {
@@ -566,7 +578,10 @@ function createHandlers(cfg, api) {
         public_note: args.public_note,
         agent_name: agentDisplayName()
       };
-      if (args.actual_hours !== undefined) payload.actual_hours = args.actual_hours;
+      if (args.actual_hours !== undefined) {
+        const raw = Number(args.actual_hours);
+        payload.actual_hours = Number.isFinite(raw) && raw > 0 ? Math.min(16, Math.max(1, Math.ceil(raw))) : args.actual_hours;
+      }
       if (args.artifacts) payload.artifacts = args.artifacts;
       const res = await api.completeImplementation(args.id, payload);
       await finishRun(args.id, 'succeeded', { stage: 'implementation' });

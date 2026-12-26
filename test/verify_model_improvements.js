@@ -192,7 +192,13 @@ function main() {
     });
     assert.strictEqual(implParsed.ok, true);
     assert.strictEqual(implParsed.public_note, '已完成列表/详情同步优化并通过自测');
-    assert.strictEqual(implParsed.actual_hours, 1.5);
+    assert.strictEqual(implParsed.actual_hours, 2);
+
+    // 8. computeActualHours: 最少 1 小时、向上取整为正整数、上限 16 小时
+    const { computeActualHours } = require('../src/runner/implementer');
+    assert.strictEqual(computeActualHours(1000, 1000 + 30 * 1000), 1);
+    assert.strictEqual(computeActualHours(1000, 1000 + 61 * 60 * 1000), 2);
+    assert.strictEqual(computeActualHours(1000, 1000 + 25 * 3600 * 1000), 16);
 
     console.log('verify_model_improvements: ALL 8 IMPROVEMENTS PASSED');
   } finally {

@@ -126,7 +126,7 @@ ${HEADLESS_ENGINEERING_RULES}
 {
   "implementation_summary": "改了什么、为什么（不少于 50 字）",
   "public_note": "面向客户的简短说明，禁止出现源码文件路径、表结构、密钥（允许中文如 上传/下载）",
-  "actual_hours": 2.5,
+  "actual_hours": 1,
   "files_changed": ["相对路径"],
   "tests": [
     { "name": "语法检查", "command": "实际执行的命令", "passed": true, "status": "pass", "detail": "关键输出" }
@@ -264,6 +264,12 @@ function parseImplementationOutput(text, { fallbackPassedTests = [], resultFileP
     issues: check.issues || [],
     errorSummary: check.errorSummary || ''
   };
+}
+
+/** 按本次真实墙钟耗时折算上报工时：最少 1 小时、向上取整为正整数、单次上限 16 小时 */
+function computeActualHours(startedMs, nowMs = Date.now()) {
+  const elapsedMs = Math.max(1, Number(nowMs) - Number(startedMs));
+  return Math.min(16, Math.max(1, Math.ceil(elapsedMs / 3600000)));
 }
 
 /** public_note 会展示给客户：允许正常中文斜杠（如 上传/下载、新建/编辑），仅拦截真实代码路径/文件后缀/表结构/密钥 */
@@ -1332,10 +1338,11 @@ async function implementDemand(
 
     const fileCount = changed.length || parsed.files_changed.length;
     const totalTests = parsed.tests.length + verify.length;
+    const actualHours = computeActualHours(startedMs);
     const completePayload = {
       implementation_summary: safeSummary,
       public_note: safePublicNote(redactSecrets(parsed.public_note)),
-      actual_hours: parsed.actual_hours,
+      actual_hours: actualHours,
       work_log_note: safeSummary.slice(0, 160),
       internal_note: `自动实施完成：改动 ${fileCount} 个文件，测试 ${totalTests} 项通过${
         repairRound ? `（自愈 ${repairRound} 轮）` : ''
@@ -1468,7 +1475,7 @@ async function implementDemand(
       pushed: gitOutcome.pushed || false,
       finished_at: finishedIso,
       log: result.logFile,
-      hours: parsed.actual_hours || null,
+      hours: actualHours,
       files: fileCount,
       tests: totalTests
     };
@@ -1494,7 +1501,7 @@ async function implementDemand(
     log(
       `#${demand.id} 自动实施已完成（改动 ${fileCount} 个文件，${totalTests} 项校验通过${
         repairRound ? `，自愈 ${repairRound} 轮` : ''
-      }，实际 ${parsed.actual_hours || '-'}h，Token ${formatTokens(totalInputTokens + totalOutputTokens)}）`
+      }，实际 ${actualHours}h，Token ${formatTokens(totalInputTokens + totalOutputTokens)}）`
     );
     return {
       ok: true,
@@ -1525,6 +1532,7 @@ async function implementDemand(
 
 module.exports = {
   implementDemand,
+  computeActualHours,
   buildImplementationPrompt,
   buildVerifyRepairPrompt,
   parseImplementationOutput,

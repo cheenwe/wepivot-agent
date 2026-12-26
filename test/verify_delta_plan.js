@@ -198,7 +198,7 @@ process.stdin.on('end', () => {
   assert.strictEqual(res.format_repaired, true, '应标记经 1 轮轻量格式修正');
   assert.strictEqual(claimCalls, 1, '只应认领 1 次，不重复释放重跑');
   assert.strictEqual(releaseCalls, 0, '不应释放认领');
-  assert.strictEqual(submittedAnalysis.estimated_hours, 2.5);
+  assert.strictEqual(submittedAnalysis.estimated_hours, 3);
   assert.strictEqual(submittedAnalysis.proposed_changes[0].target, 'src/billing/invoice_service.js');
   assert.strictEqual(res.input_tokens, 1220, '应累加主调用(900)+修正轮(320)=1220 input_tokens');
   assert.strictEqual(res.output_tokens, 560, '应累加主调用(450)+修正轮(110)=560 output_tokens');

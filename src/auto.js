@@ -251,6 +251,7 @@ ${HEADLESS_ENGINEERING_RULES}
 \`\`\`
 
 以上 Markdown 报告与 JSON 代码块必须作为回复正文直接输出，输出完即结束。
+注：\`estimated_hours\` 必须为不少于 1 的**正整数**（禁止小数小时）。
 ${projectChecklist ? `\n${projectChecklist}\n` : ''}${knowledgeBlock ? `\n## 平台知识运行时注入（Working Set）\n${knowledgeBlock}\n` : ''}${lessonsBlock ? `\n## 项目历史经验教训\n${lessonsBlock}\n` : ''}
 ## 当前工作区与动态任务上下文
 - 本地工作区根目录：${repoLayoutDesc}

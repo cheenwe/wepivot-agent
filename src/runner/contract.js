@@ -17,8 +17,15 @@ const ProposedChangeSchema = z.object({
   line_hints: z.string().trim().max(120).optional()
 });
 
+function normalizeWholeHours(raw, max = 500) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return raw;
+  return Math.min(max, Math.max(1, Math.ceil(n)));
+}
+
 const AnalysisSchema = z.object({
-  estimated_hours: z.number().positive('estimated_hours 必须大于 0').max(500, 'estimated_hours 不能超过 500'),
+  estimated_hours: z.number().int('estimated_hours 必须为整数小时').min(1, 'estimated_hours 最少为 1 小时').max(500, 'estimated_hours 不能超过 500'),
   proposed_changes: z.array(ProposedChangeSchema).min(1, 'proposed_changes 至少包含 1 项'),
   note: z.string().optional(),
   needs_split: z.boolean().optional(),
@@ -43,7 +50,7 @@ const ImplementationSchema = z.object({
   tests: z.array(TestResultSchema).min(1, 'tests 至少包含 1 条通过的验证记录'),
   public_note: z.string().trim().min(1, 'public_note 不能为空'),
   implementation_summary: z.string().trim().optional(),
-  actual_hours: z.number().positive().max(500).optional(),
+  actual_hours: z.number().int('actual_hours 必须为整数小时').min(1, 'actual_hours 最少为 1 小时').max(16, '单人单条 actual_hours 不能超过 16 小时').optional(),
   files_changed: z.array(z.string()).optional(),
   lessons_learned: z.array(LessonItemSchema).optional()
 });
@@ -226,10 +233,7 @@ function validateAnalysisOutput(text, { resultFilePath = '' } = {}) {
     .slice(0, 6);
 
   const normalized = {
-    estimated_hours:
-      typeof src.estimated_hours === 'string' && src.estimated_hours.trim() !== '' && !Number.isNaN(Number(src.estimated_hours))
-        ? Number(src.estimated_hours)
-        : src.estimated_hours,
+    estimated_hours: normalizeWholeHours(src.estimated_hours, 500),
     proposed_changes: Array.isArray(src.proposed_changes)
       ? src.proposed_changes.map((item) => {
           if (!item || typeof item !== 'object') return item;
@@ -358,10 +362,7 @@ function validateImplementationOutput(text, { fallbackPassedTests = [], resultFi
   const effectiveTests =
     candidateTests.length > 0 ? candidateTests : fallbackList;
 
-  const actualHoursNum =
-    src.actual_hours !== undefined && src.actual_hours !== null && String(src.actual_hours).trim() !== ''
-      ? Number(src.actual_hours)
-      : undefined;
+  const actualHoursNum = normalizeWholeHours(src.actual_hours, 16);
 
   // 容错归一化可选的 lessons_learned（自学习经验提炼），绝不因格式轻微偏差阻断主契约
   const rawLessons = Array.isArray(src.lessons_learned) ? src.lessons_learned : [];
@@ -385,7 +386,7 @@ function validateImplementationOutput(text, { fallbackPassedTests = [], resultFi
     public_note: src.public_note !== undefined ? String(src.public_note) : '',
     implementation_summary:
       src.implementation_summary !== undefined ? String(src.implementation_summary).trim() : '',
-    actual_hours: Number.isFinite(actualHoursNum) && actualHoursNum > 0 ? actualHoursNum : undefined,
+    actual_hours: typeof actualHoursNum === 'number' && Number.isInteger(actualHoursNum) && actualHoursNum >= 1 ? actualHoursNum : undefined,
     files_changed: Array.isArray(src.files_changed) ? src.files_changed.map(String) : [],
     lessons_learned: normalizedLessons.length ? normalizedLessons : undefined
   };
@@ -452,7 +453,7 @@ ${tail}
 }
 \`\`\`
 要求：
-1. \`estimated_hours\` 必须为大于 0 且不超过 500 的数字（number）。
+1. \`estimated_hours\` 必须为不少于 1 且不超过 500 的**正整数**（禁止小数小时）。
 2. \`proposed_changes\` 至少 1 项，每项 \`file\` 非空、\`action\` 必须是 \`create\` / \`modify\` / \`delete\` 之一、\`summary\` 不少于 5 字。
 3. 仅输出一个 \`\`\`json ... \`\`\` 代码块，不要附加解释文字。
 `;
@@ -494,7 +495,7 @@ ${tail}
 {
   "implementation_summary": "简述改了什么与验证结论（不少于50字）",
   "public_note": "面向客户的简短进度说明（禁止出现文件路径、表名或敏感信息）",
-  "actual_hours": 1.5,
+  "actual_hours": 1,
   "files_changed": ["相对路径"],
   "tests": [
     { "name": "检查项名称", "command": "实际执行的命令", "passed": true, "status": "pass", "detail": "关键输出" }
@@ -504,12 +505,14 @@ ${tail}
 要求：
 1. \`tests\` 中**只能列出真实通过的检查项**（至少 1 项且 \`passed\` 必须为 \`true\`）；未在当前环境执行的浏览器手工检查不要放进 \`tests\`。
 2. \`implementation_summary\` 不少于 30 字，\`public_note\` 非空且不含 \`/\` 或代码文件名后缀。
-3. 仅输出一个 \`\`\`json ... \`\`\` 代码块，不要附加多余文字。
+3. \`actual_hours\` 必须为不少于 1 的**正整数**（禁止小数），单人单条上限 16 小时。
+4. 仅输出一个 \`\`\`json ... \`\`\` 代码块，不要附加多余文字。
 `;
 }
 
 module.exports = {
   RESULT_FILE_REL,
+  normalizeWholeHours,
   AnalysisSchema,
   ImplementationSchema,
   tryParseJsonRelaxed,
