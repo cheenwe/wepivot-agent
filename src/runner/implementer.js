@@ -510,22 +510,27 @@ async function implementDemand(
       return { ok: false, reason: 'conflict' };
     }
     if (err.status === 429) {
+      const reasonCode = (err.body && err.body.reason_code) || '';
+      const isCircuitBreaker =
+        reasonCode === 'CIRCUIT_BREAKER_TRIPPED' ||
+        /连续失败|熔断阈值/.test(String(err.message || ''));
+      const cat = isCircuitBreaker ? 'CIRCUIT_BREAKER_TRIPPED' : 'BUDGET_EXCEEDED';
       entry.impl = {
         status: 'gave_up',
-        failure_category: 'BUDGET_EXCEEDED',
+        failure_category: cat,
         reason: err.message,
         attempts,
         at: at()
       };
       sendAlert(cfg, {
         level: 'error',
-        title: 'WePivot 触发平台预算/熔断保护',
+        title: isCircuitBreaker ? 'WePivot 触发连续失败安全熔断' : 'WePivot 触发平台预算保护',
         message: `#${demand.id} 实施认领被平台拦截（429）：${err.message}`,
         demand_id: demand.id,
-        key: `budget-429:implementation:${demand.id}`
+        key: `${isCircuitBreaker ? 'circuit-429' : 'budget-429'}:implementation:${demand.id}`
       });
-      log(`[BUDGET_EXCEEDED] #${demand.id} 实施认领被平台熔断拦截（429）：${err.message}`);
-      return { ok: false, reason: 'budget_exceeded', failure_category: 'BUDGET_EXCEEDED', error: err.message };
+      log(`[${cat}] #${demand.id} 实施认领被平台熔断拦截（429）：${err.message}`);
+      return { ok: false, reason: isCircuitBreaker ? 'circuit_breaker' : 'budget_exceeded', failure_category: cat, error: err.message };
     }
     entry.impl = { status: 'failed', reason: err.message, attempts, at: at() };
     log(`#${demand.id} 认领实施失败：${err.message}`);
@@ -700,8 +705,9 @@ async function implementDemand(
         code: result.code,
         output: result.output
       });
-      if (probeCat === 'QUOTA_EXCEEDED') {
+      if (probeCat === 'QUOTA_EXCEEDED' || probeCat === 'AUTH_ERROR') {
         setQuotaPause(activeCommand, extractErrorSnippet(result.output, 10, 400));
+        log(`#${demand.id} 主 CLI 不可用（${probeCat}），已暂停 30 分钟并尝试跨 CLI 降级`);
       }
       if (
         idx + 1 >= execChain.length ||
@@ -713,6 +719,13 @@ async function implementDemand(
         })
       ) {
         break;
+      }
+      if (probeCat === 'QUOTA_EXCEEDED' || probeCat === 'AUTH_ERROR') {
+        const failedCli = step.cli || '';
+        while (idx + 1 < execChain.length && execChain[idx + 1].cli === failedCli && failedCli) {
+          idx += 1;
+        }
+        if (idx + 1 >= execChain.length) break;
       }
     }
 

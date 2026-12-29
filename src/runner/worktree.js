@@ -104,16 +104,21 @@ function removeWorktreeQuiet(repoDir, wtDir) {
 }
 
 /** 清理守护进程崩溃/机器重启残留的孤儿 worktree 目录 */
-function pruneOrphanWorktrees(profile, workspace, { maxAgeMs = 4 * 60 * 60 * 1000, log = () => {} } = {}) {
+function pruneOrphanWorktrees(profile, workspace, { maxAgeMs = 4 * 60 * 60 * 1000, activeDemandIds = null, log = () => {} } = {}) {
   const paths = getRuntimePaths(profile);
   if (!fs.existsSync(paths.worktreesDir)) return 0;
   const repos = detectGitRepos(workspace);
+  const activeSet = activeDemandIds
+    ? new Set(Array.from(activeDemandIds, (v) => String(v)))
+    : null;
   const now = Date.now();
   let pruned = 0;
 
   try {
     for (const entry of fs.readdirSync(paths.worktreesDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || !entry.name.startsWith('demand-')) continue;
+      const demandId = entry.name.slice('demand-'.length);
+      if (activeSet && activeSet.has(demandId)) continue;
       const dir = path.join(paths.worktreesDir, entry.name);
       let stat;
       try {

@@ -797,16 +797,30 @@ function executeAgentCliOnce(cfg, {
             ? parseCursorStreamOutput(rawOutput)
             : { matched: false };
         const dshStdout = spec.baseBin === 'dsh' ? Buffer.concat(stdoutChunks).toString('utf8').trim() : '';
+        const strippedRaw = stripTraePromptEcho(rawOutput);
         const output =
           structuredParsed.matched && structuredParsed.responseText
             ? structuredParsed.responseText
-            : dshStdout || rawOutput;
+            : dshStdout || strippedRaw;
         const durationMs = Date.now() - startedAt;
         const rawUsage = (structuredParsed.matched && structuredParsed.usage) || extractTokenUsage(rawOutput, content);
-        const usage = normalizeUsageTelemetry(rawUsage, {
-          rawOutputChars: rawOutput.length,
-          responseChars: output.length
-        });
+        const failCat =
+          code !== 0 || timedOut || runEntry.cancelled || runEntry.leaseLost
+            ? classifyFailure({
+                timedOut,
+                cancelled: runEntry.cancelled,
+                leaseLost: runEntry.leaseLost,
+                code,
+                output
+              })
+            : '';
+        const usage =
+          rawUsage.estimated && ['AUTH_ERROR', 'QUOTA_EXCEEDED', 'CLI_CONFIG_ERROR'].includes(failCat)
+            ? { input_tokens: 0, output_tokens: 0, estimated: true }
+            : normalizeUsageTelemetry(rawUsage, {
+                rawOutputChars: strippedRaw.length,
+                responseChars: output.length
+              });
         const agentMeta = describeAgentWithUsage(command, rawOutput);
         try {
           if (cfg && cfg.name) {
@@ -856,7 +870,29 @@ function executeAgentCliOnce(cfg, {
 
 const DIFF_LINE_RE = /^(?:diff --git |index [0-9a-f]+\.\.|@@\s[-+\d,\s]+@@|--- |\+\+\+ |[+-](?![+-]))/;
 const ERROR_SIGNAL_RE =
-  /(ACCOUNT_QUOTA|Insufficient Balance|quota_exceeded|credit balance is too low|out of credits|insufficient_quota|Error:|TypeError:|SyntaxError:|ReferenceError:|RangeError:|ERR!|FATAL|dsh:|Exception:|Traceback|HTTP\s+[45]\d\d|unauthorized|forbidden|timed?\s*out|ENOENT|ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed|status\s+[45]\d\d|\bfailed\b)/i;
+  /(ACCOUNT_QUOTA|Insufficient Balance|quota_exceeded|credit balance is too low|out of credits|insufficient_quota|Trae chat error|会员可使用\s*CLI|请升级权益|login_blocked|code=1005|Authentication required|authentication failed or timed out|Error:|TypeError:|SyntaxError:|ReferenceError:|RangeError:|ERR!|FATAL|dsh:|Exception:|Traceback|HTTP\s+[45]\d\d|unauthorized|forbidden|timed?\s*out|ENOENT|ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed|status\s+[45]\d\d|\bfailed\b)/i;
+
+/** 剥离 Trae CLI 将完整输入 Prompt（含示例 JSON）回显到 stdout 的噪声，避免误判 JSON=true 与虚高 Token */
+function stripTraePromptEcho(rawOutput) {
+  const text = String(rawOutput || '');
+  if (!text || !/TRAE CLI v/i.test(text)) return text;
+  const userIdx = text.search(/\r?\n-{4,}\r?\nuser\r?\n/i);
+  if (userIdx === -1) return text;
+
+  const afterUser = text.slice(userIdx);
+  // 1. 优先截取 assistant 正文段
+  const assistantMatches = [...afterUser.matchAll(/\r?\n(?:--------\r?\n)?assistant\r?\n/gi)];
+  if (assistantMatches.length > 0) {
+    const last = assistantMatches[assistantMatches.length - 1];
+    return afterUser.slice(last.index + last[0].length).trim();
+  }
+  // 2. 无 assistant 段且存在 Trae 报错行时，仅保留错误输出，彻底剔除回显 Prompt
+  const errMatch = afterUser.match(/(?:^\d{4}-\d{2}-\d{2}T[^\n]*ERROR Trae chat error:.*$|^ERROR:\s*.*$)/im);
+  if (errMatch && typeof errMatch.index === 'number') {
+    return afterUser.slice(errMatch.index).trim();
+  }
+  return text;
+}
 
 /** 截取脱敏错误摘要：过滤 diff 正文噪声并优先提取真实报错行，长度 <= maxBytes */
 function extractErrorSnippet(output, maxLines = 30, maxBytes = 2048) {
@@ -932,9 +968,9 @@ function classifyFailure({ timedOut = false, cancelled = false, leaseLost = fals
   ) {
     return 'CLI_CONFIG_ERROR';
   }
-  // 鉴权/密钥失效属于不可重试的确定性配置错误，必须快速熔断告警，避免空转 24 次
+  // 鉴权/密钥失效/权益未开通属于不可重试的确定性配置错误，必须快速熔断告警并触发跨 CLI 降级，避免空转
   if (
-    /(unauthorized|invalid_api_key|invalid api key|authentication_error|api key not valid|401\s+unauthorized|403\s+forbidden|expired.*(?:token|key))/i.test(
+    /(unauthorized|invalid_api_key|invalid api key|authentication_error|api key not valid|401\s+unauthorized|403\s+forbidden|expired.*(?:token|key)|会员可使用\s*CLI|请升级权益|login_blocked|code=1005|authentication\s+required|authentication\s+failed\s+or\s+timed\s+out|please\s+visit\s+the\s+url\s+to\s+log\s+in|not\s+logged\s+in)/i.test(
       out
     )
   ) {
@@ -1103,6 +1139,7 @@ module.exports = {
   parseAgyStructuredOutput,
   parseCursorStreamOutput,
   formatLiveLogLine,
+  stripTraePromptEcho,
   splitCommandArgs,
   wrapUntrustedDemand,
   killAgentProcesses,

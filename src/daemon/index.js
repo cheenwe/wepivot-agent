@@ -1202,30 +1202,69 @@ async function runDaemons(configs) {
 
     // 定期全量对账循环（保底，SSE 模式下不轮询 /events，仅按 sync_interval_ms 轻量对账）
     let lastReapAt = 0;
-    const syncTimer = setInterval(async () => {
-      if (ctx.stopping || groupCtx.stopping) return;
-      if (Date.now() - lastReapAt >= 10 * 60 * 1000 && typeof primary.api?.reapStaleLocks === 'function') {
-        lastReapAt = Date.now();
-        try {
-          const reapRes = await primary.api.reapStaleLocks();
-          const reapedDemands = Number(reapRes?.reaped_count || 0);
-          const reapedRuns = Number(reapRes?.reaped_runs || 0);
-          if (reapedDemands > 0 || reapedRuns > 0) {
-            primary.log(`[reap] 自动收割过期租约 ${reapedDemands} 条、超时运行 ${reapedRuns} 条`);
+    let lastPruneWorktreesAt = 0;
+    let syncInFlight = false;
+    const collectActiveDemandIds = () => {
+      const ids = new Set();
+      for (const w of groupWorkers) {
+        const q = (w.state && w.state.queue) || {};
+        for (const [id, ent] of Object.entries(q)) {
+          if (!ent || typeof ent !== 'object') continue;
+          if ((ent.auto && ent.auto.status === 'running') || (ent.impl && ent.impl.status === 'running')) {
+            ids.add(String(id));
           }
-        } catch (_err) {
-          /* ignore */
         }
       }
-      for (const w of groupWorkers) {
-        try {
-          await w.syncRemoteConfig('sync');
-          await w.refreshRulesIfNeeded();
-          await w.runSync();
-          w.clearSyncError();
-        } catch (err) {
-          w.logSyncError(err);
+      return ids;
+    };
+    const syncTimer = setInterval(async () => {
+      if (ctx.stopping || groupCtx.stopping || syncInFlight) return;
+      syncInFlight = true;
+      try {
+        if (Date.now() - lastReapAt >= 10 * 60 * 1000 && typeof primary.api?.reapStaleLocks === 'function') {
+          lastReapAt = Date.now();
+          try {
+            const reapRes = await primary.api.reapStaleLocks();
+            const reapedDemands = Number(reapRes?.reaped_count || 0);
+            const reapedRuns = Number(reapRes?.reaped_runs || 0);
+            if (reapedDemands > 0 || reapedRuns > 0) {
+              primary.log(`[reap] 自动收割过期租约 ${reapedDemands} 条、超时运行 ${reapedRuns} 条`);
+            }
+          } catch (_err) {
+            /* ignore */
+          }
         }
+        if (Date.now() - lastPruneWorktreesAt >= 60 * 60 * 1000) {
+          lastPruneWorktreesAt = Date.now();
+          const activeIds = collectActiveDemandIds();
+          for (const w of groupWorkers) {
+            if (!w.cfg.workspace) continue;
+            try {
+              const pruned = pruneOrphanWorktrees(w.cfg.name, w.cfg.workspace, {
+                maxAgeMs: 2 * 60 * 60 * 1000,
+                activeDemandIds: activeIds,
+                log: w.log
+              });
+              if (pruned > 0) {
+                w.log(`[worktree] 定时回收 ${pruned} 个超龄孤儿 worktree`);
+              }
+            } catch (_err) {
+              /* ignore */
+            }
+          }
+        }
+        for (const w of groupWorkers) {
+          try {
+            await w.syncRemoteConfig('sync');
+            await w.refreshRulesIfNeeded();
+            await w.runSync();
+            w.clearSyncError();
+          } catch (err) {
+            w.logSyncError(err);
+          }
+        }
+      } finally {
+        syncInFlight = false;
       }
     }, primary.cfg.sync_interval_ms || 5 * 60 * 1000);
 
@@ -1262,6 +1301,8 @@ async function runDaemons(configs) {
       }
     };
 
+    let sseConnectedCount = 0;
+    let lastSseConnectedLogAt = 0;
     const sse = new SseClient({
       domain: primary.cfg.domain,
       token: primary.cfg.token,
@@ -1273,11 +1314,16 @@ async function runDaemons(configs) {
       log: groupLog,
       onConnected: ({ projects }) => {
         touchLocalHeartbeat(true);
-        groupLog(
-          `[sse] 单连接已建立（node=${nodeId}，复用监听 ${projects.length || groupWorkers.length} 个项目：${
-            projects.join(',') || 'all'
-          }）`
-        );
+        sseConnectedCount += 1;
+        const now = Date.now();
+        if (sseConnectedCount === 1 || now - lastSseConnectedLogAt >= 60 * 60 * 1000) {
+          lastSseConnectedLogAt = now;
+          groupLog(
+            `[sse] 单连接已建立（node=${nodeId}，复用监听 ${projects.length || groupWorkers.length} 个项目：${
+              projects.join(',') || 'all'
+            }）${sseConnectedCount > 1 ? `（近 1h 静默重连累计 #${sseConnectedCount}）` : ''}`
+          );
+        }
         for (const w of groupWorkers) {
           void w.syncRemoteConfig('reconnect');
         }

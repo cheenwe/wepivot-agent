@@ -7,13 +7,54 @@
 
 const fs = require('fs');
 const path = require('path');
-const { executeAgentCli } = require('./executor');
+const crypto = require('crypto');
+const { executeAgentCli, classifyFailure, setQuotaPause, getQuotaPause, extractErrorSnippet } = require('./executor');
 const { detectInstalledClis, resolveCliPresetCommand } = require('./model_router');
 const { ensureGitExclude } = require('./prompt_builder');
+const { getRuntimePaths } = require('../daemon/scheduler');
 
 const TEXT_ONLY_PATTERN = /(?:^|\/|\s)(?:dsh|deepseek)(?:[\s-]|$)/i;
 const VISION_FALLBACK_ORDER = ['agy', 'cursor-agent', 'claude'];
 const TMP_ASSETS_REL_ROOT = '.wepivot/tmp-assets';
+const VISION_CACHE_MAX_ENTRIES = 200;
+
+function hashFileSha256(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return '';
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  } catch (_err) {
+    return '';
+  }
+}
+
+function visionCachePath(cfg) {
+  const profile = (cfg && cfg.name) || 'default';
+  const dir = getRuntimePaths(profile).attachmentsDir;
+  return path.join(dir, '.vision-cache.json');
+}
+
+function loadVisionCache(cfg) {
+  try {
+    const fp = visionCachePath(cfg);
+    if (!fs.existsSync(fp)) return {};
+    const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_err) {
+    return {};
+  }
+}
+
+function saveVisionCache(cfg, cache) {
+  try {
+    const fp = visionCachePath(cfg);
+    fs.mkdirSync(path.dirname(fp), { recursive: true });
+    const entries = Object.entries(cache || {}).sort((a, b) => Number(b[1]?.ts || 0) - Number(a[1]?.ts || 0));
+    const trimmed = Object.fromEntries(entries.slice(0, VISION_CACHE_MAX_ENTRIES));
+    fs.writeFileSync(fp, JSON.stringify(trimmed, null, 2), 'utf8');
+  } catch (_err) {
+    /* 缓存写入失败不影响主流程 */
+  }
+}
 
 function isVisionCapableCli(command) {
   const cmd = String(command || '').trim();
@@ -69,25 +110,60 @@ function cleanupStagedAssets(workspaceDir, demandId) {
   }
 }
 
-function resolveVisionCommand(cfg) {
+function resolveVisionCommands(cfg) {
+  const cmds = [];
+  const seen = new Set();
+  const push = (c) => {
+    const val = String(c || '').trim();
+    if (!val || seen.has(val)) return;
+    if (getQuotaPause(val)) return;
+    seen.add(val);
+    cmds.push(val);
+  };
   if (cfg && cfg.vision_command && String(cfg.vision_command).trim()) {
-    return String(cfg.vision_command).trim();
+    push(cfg.vision_command);
   }
   const installed = detectInstalledClis();
   for (const key of VISION_FALLBACK_ORDER) {
     if (installed.includes(key)) {
-      const cmd = resolveCliPresetCommand(key, { readOnly: true, localCfg: cfg });
-      if (cmd) return cmd;
+      push(resolveCliPresetCommand(key, { readOnly: true, localCfg: cfg }));
     }
   }
-  return '';
+  return cmds;
 }
 
-async function describeImagesWithVisionCli(cfg, images, { workspaceDir, demandId, log = () => {} } = {}) {
-  const visionCmd = resolveVisionCommand(cfg);
-  if (!visionCmd) return false;
+function resolveVisionCommand(cfg) {
+  return resolveVisionCommands(cfg)[0] || '';
+}
 
-  const listLines = images.map(
+async function describeImagesWithVisionCli(
+  cfg,
+  images,
+  { workspaceDir, demandId, log = () => {}, runVisionCli = null, availableCommands = null } = {}
+) {
+  // 1. 按图片 sha256 读取持久化缓存，避免重试时重复烧视觉 Token
+  const cache = loadVisionCache(cfg);
+  const hashes = images.map((img) => hashFileSha256(img.workspaceFile || img.file));
+  const missIndices = [];
+  for (let i = 0; i < images.length; i += 1) {
+    const h = hashes[i];
+    const hit = h && cache[h] && typeof cache[h].text === 'string' && cache[h].text.trim();
+    if (hit) {
+      images[i].visionDescription = hit;
+    } else {
+      missIndices.push(i);
+    }
+  }
+  if (missIndices.length === 0) {
+    log(`#${demandId} 命中视觉解析缓存（${images.length} 张截图，跳过重复调用）`);
+    return true;
+  }
+
+  const visionCmds = Array.isArray(availableCommands) ? availableCommands : resolveVisionCommands(cfg);
+  if (!visionCmds.length) return missIndices.length < images.length;
+
+  const missingImages = missIndices.map((idx) => images[idx]);
+  const listLines = missingImages.map(
     (img, idx) => `${idx + 1}. ${img.workspaceRelPath || img.file}`
   );
   const promptText = [
@@ -96,34 +172,61 @@ async function describeImagesWithVisionCli(cfg, images, { workspaceDir, demandId
     ...listLines
   ].join('\n');
 
-  try {
-    const res = await executeAgentCli(cfg, {
-      command: visionCmd,
-      promptText,
-      demandId,
-      workspace: workspaceDir || process.cwd(),
-      timeoutMinutes: 1,
-      logPrefix: 'vision-caption'
-    });
-    const out = String((res && res.output) || '').trim();
-    if (res && res.code === 0 && !res.timedOut && out.length >= 15) {
-      // 尽量按编号拆回每张图，拆不出则挂在第一张并标为汇总
-      const summary = out.slice(0, 3000);
-      if (images.length === 1) {
-        images[0].visionDescription = summary;
-      } else {
-        images[0].visionDescription = `[全部 ${images.length} 张截图视觉解析汇总]\n${summary}`;
-        for (let i = 1; i < images.length; i += 1) {
-          images[i].visionDescription = '（已包含在上方视觉解析汇总中）';
+  const runner =
+    typeof runVisionCli === 'function'
+      ? runVisionCli
+      : (cmd) =>
+          executeAgentCli(cfg, {
+            command: cmd,
+            promptText,
+            demandId,
+            workspace: workspaceDir || process.cwd(),
+            timeoutMinutes: 1,
+            logPrefix: 'vision-caption'
+          });
+
+  for (const visionCmd of visionCmds) {
+    try {
+      const res = await runner(visionCmd, promptText, missingImages);
+      const out = String((res && res.output) || '').trim();
+      if (res && res.code === 0 && !res.timedOut && out.length >= 15) {
+        const summary = out.slice(0, 3000);
+        const now = Date.now();
+        if (missingImages.length === 1) {
+          const idx = missIndices[0];
+          images[idx].visionDescription = summary;
+          if (hashes[idx]) cache[hashes[idx]] = { text: summary, ts: now };
+        } else {
+          const firstIdx = missIndices[0];
+          const groupText = `[全部 ${missingImages.length} 张截图视觉解析汇总]\n${summary}`;
+          images[firstIdx].visionDescription = groupText;
+          if (hashes[firstIdx]) cache[hashes[firstIdx]] = { text: groupText, ts: now };
+          for (let k = 1; k < missIndices.length; k += 1) {
+            const idx = missIndices[k];
+            const refText = '（已包含在上方视觉解析汇总中）';
+            images[idx].visionDescription = refText;
+            if (hashes[idx]) cache[hashes[idx]] = { text: groupText, ts: now };
+          }
         }
+        saveVisionCache(cfg, cache);
+        log(`#${demandId} 已通过视觉 CLI 预解析 ${missingImages.length} 张截图并写入缓存`);
+        return true;
       }
-      log(`#${demandId} 已通过视觉 CLI 预解析 ${images.length} 张截图`);
-      return true;
+      const cat = classifyFailure({
+        timedOut: Boolean(res && res.timedOut),
+        code: (res && res.code) || 1,
+        output: out
+      });
+      if (cat === 'AUTH_ERROR' || cat === 'QUOTA_EXCEEDED') {
+        setQuotaPause(visionCmd, extractErrorSnippet(out, 6, 300));
+        log(`#${demandId} 视觉 CLI 不可用（${cat}），已暂停并尝试下一个备选视觉 CLI`);
+        continue;
+      }
+    } catch (err) {
+      log(`#${demandId} 视觉预解析跳过：${err.message}`);
     }
-  } catch (err) {
-    log(`#${demandId} 视觉预解析跳过：${err.message}`);
   }
-  return false;
+  return missIndices.length < images.length;
 }
 
 async function prepareAssetsForCli(cfg, assets, { command = '', workspaceDir = '', demandId = '', log = () => {} } = {}) {
@@ -150,6 +253,9 @@ async function prepareAssetsForCli(cfg, assets, { command = '', workspaceDir = '
 
 module.exports = {
   TMP_ASSETS_REL_ROOT,
+  hashFileSha256,
+  resolveVisionCommands,
+  describeImagesWithVisionCli,
   isVisionCapableCli,
   stageAssetsInWorkspace,
   cleanupStagedAssets,

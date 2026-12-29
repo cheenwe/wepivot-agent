@@ -190,6 +190,12 @@ async function main() {
     if (origHome === undefined) delete process.env.WEPIVOT_HOME;
     else process.env.WEPIVOT_HOME = origHome;
     fs.rmSync(tmpHome, { recursive: true, force: true });
+    try {
+      const leakedRuntime = path.join(os.homedir(), '.wepivot', 'runtime', testProfile);
+      if (fs.existsSync(leakedRuntime)) fs.rmSync(leakedRuntime, { recursive: true, force: true });
+    } catch (_e) {
+      /* ignore */
+    }
   }
 
   // 7. Strict Cursor workspace isolation (never falls back to default_profile)

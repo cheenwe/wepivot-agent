@@ -472,7 +472,7 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
       status: 'running',
       attempt: 1,
       model: modelName,
-      ...toReportFields({ ...agentMeta, agent: roleCfg.agent || agentMeta.agent }),
+      ...toReportFields(agentMeta),
       started_at: startedAtIso
     });
   } catch (err) {
@@ -481,6 +481,7 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
 
   // 3. 复用需求专属 worktree，采集 diff 供 QA / Review / Release 检视
   let sandbox = null;
+  let shouldCleanupWorktree = ['merge_deploy', 'distill'].includes(stage);
   let workDir = cfg.workspace || process.cwd();
   let diffArtifacts = { diff_stat: '', diff_patch: '', added_lines: 0, deleted_lines: 0 };
 
@@ -595,8 +596,9 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         ? buildContractRepairPrompt({ stage, role, contractError, previousOutput: prevOutput, originalPrompt: promptText })
         : promptText;
       fs.writeFileSync(promptFile, attemptPrompt, 'utf8');
+      const stepAgentMeta = describeAgent(activeCmd);
       log(
-        `#${demandId} [${role}/${stage}] 启动本地 CLI：${step.cli || roleCfg.agent || agentMeta.agent}（model=${activeStepModel || modelName}）${
+        `#${demandId} [${role}/${stage}] 启动本地 CLI：${stepAgentMeta.agent_label}（cli=${step.cli || stepAgentMeta.agent}，model=${activeStepModel || 'default'}）${
           attempt > 1 ? (useContractRepair ? '（契约自愈重试）' : execIdx > 0 ? '（跨 CLI 降级重试）' : '（瞬时失败重试）') : ''
         }`
       );
@@ -632,8 +634,12 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         const snippet = extractErrorSnippet(execRes.output);
         lastFailureCategory = cat;
         lastErrorSnippet = snippet || `exit=${execRes.code}`;
-        if (cat === 'QUOTA_EXCEEDED') {
+        if (cat === 'QUOTA_EXCEEDED' || cat === 'AUTH_ERROR') {
           setQuotaPause(activeCmd, snippet);
+          const failedCli = step.cli || '';
+          while (execIdx + 1 < execChain.length && execChain[execIdx + 1].cli === failedCli && failedCli) {
+            execIdx += 1;
+          }
         }
         if (
           execIdx + 1 < execChain.length &&
@@ -670,7 +676,10 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
     }
 
     if (lastFailureCategory) {
-      const lastAgentMeta = (execRes && execRes.agent) || agentMeta;
+      if (['AUTH_ERROR', 'QUOTA_EXCEEDED', 'BUDGET_EXCEEDED', 'CIRCUIT_BREAKER_TRIPPED', 'CLI_CONFIG_ERROR'].includes(lastFailureCategory)) {
+        shouldCleanupWorktree = true;
+      }
+      const lastAgentMeta = (execRes && execRes.agent) || describeAgent(activeCmd) || agentMeta;
       if (lastFailureCategory === 'QUOTA_EXCEEDED') {
         const pause = setQuotaPause(activeCmd, lastErrorSnippet);
         if (pause.shouldAlert) {
@@ -704,7 +713,7 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
         duration_ms: totalDurationMs,
         input_tokens: totalInputTokens,
         output_tokens: totalOutputTokens,
-        ...toReportFields({ ...lastAgentMeta, agent: roleCfg.agent || (lastAgentMeta && lastAgentMeta.agent) }),
+        ...toReportFields(lastAgentMeta),
         failure_category: lastFailureCategory,
         error_snippet: lastErrorSnippet,
         started_at: startedAtIso,
@@ -768,7 +777,13 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
       });
     }
 
+    const nextStage = submitResult && submitResult.demand && submitResult.demand.pipeline_stage;
+    if (nextStage === 'handed_to_human' || nextStage === 'done') {
+      shouldCleanupWorktree = true;
+    }
+
     // 6. 上报 AgentRun 成功
+    const actualAgentMeta = (execRes && execRes.agent) || describeAgent(activeCmd) || agentMeta;
     await roleApi.reportRun({
       run_id: runId,
       project_uuid: cfg.project_uuid || demand.project_uuid || '',
@@ -782,7 +797,7 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
       duration_ms: totalDurationMs,
       input_tokens: totalInputTokens,
       output_tokens: totalOutputTokens,
-      ...toReportFields({ ...(execRes.agent || agentMeta), agent: roleCfg.agent || (execRes.agent && execRes.agent.agent) }),
+      ...toReportFields(actualAgentMeta),
       started_at: startedAtIso,
       finished_at: new Date().toISOString()
     }).catch((err) => {
@@ -792,7 +807,7 @@ async function runRoleStage(cfg, demandId, { stage, role, mention = null, log = 
     log(`#${demandId} [${role}/${stage}] 执行完成（${Math.round(totalDurationMs / 1000)}s，尝试 ${usedAttempts} 次）`);
     return { ok: true, runId, result: submitResult };
   } finally {
-    if (sandbox && sandbox.enabled && ['merge_deploy', 'distill'].includes(stage)) {
+    if (sandbox && sandbox.enabled && shouldCleanupWorktree) {
       sandbox.cleanup();
     }
   }

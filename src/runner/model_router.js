@@ -212,8 +212,13 @@ function buildModelChain({ cfg = {}, stage = 'analysis', demand = null, override
 /** 判断本次失败是否适合自动切换到下一个降级模型或备选 CLI 重试 */
 function shouldFallbackToNextModel({ timedOut = false, code = 0, failureCategory = '', output = '' } = {}) {
   if (timedOut) return true;
-  if (['MODEL_API_ERROR', 'CLI_TIMEOUT', 'QUOTA_EXCEEDED'].includes(failureCategory)) return true;
-  if (code !== 0 && /(429|rate limit|quota|insufficient\s+balance|overloaded|502|503|504|timeout|ECONNRESET)/i.test(String(output || ''))) {
+  if (['MODEL_API_ERROR', 'CLI_TIMEOUT', 'QUOTA_EXCEEDED', 'AUTH_ERROR'].includes(failureCategory)) return true;
+  if (
+    code !== 0 &&
+    /(429|rate limit|quota|insufficient\s+balance|overloaded|502|503|504|timeout|ECONNRESET|login_blocked|code=1005|会员可使用|authentication\s+required)/i.test(
+      String(output || '')
+    )
+  ) {
     return true;
   }
   return false;
